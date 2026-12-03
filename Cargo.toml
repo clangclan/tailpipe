@@ -38,6 +38,9 @@ log = { version = "0.4", features = ["std"] }
 hex = "0.4"
 chrono = "0.4"
 serde_json = "1"
+# Updates from GitHub releases (src/update.rs).
+ureq = { version = "3", default-features = false, features = ["rustls", "win-system-proxy"] }
+ed25519-dalek = "2"
 
 [target."cfg(windows)".dependencies]
 windows-service = "0.7"
