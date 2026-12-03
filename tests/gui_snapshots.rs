@@ -199,7 +199,13 @@ fn snap_explorer() {
 }
 
 fn spec(dir: Direction, local: &str, remote: &str) -> JobSpec {
-    JobSpec { dir, host: "100.64.0.2".into(), host_label: "HOME-NAS".into(), local: local.into(), remote: remote.into() }
+    JobSpec {
+        dir,
+        host: "100.64.0.2".into(),
+        host_label: "HOME-NAS".into(),
+        local: local.into(),
+        remote: remote.into(),
+    }
 }
 
 fn job(id: u64, spec: JobSpec, state: JobState) -> JobView {
