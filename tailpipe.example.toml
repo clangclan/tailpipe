@@ -1,0 +1,32 @@
+# Tailpipe configuration (protocol: TSFT, Tailscale Fast Transfer)
+# Use the same psk on every machine that should talk to each other.
+psk = "REPLACE-WITH-THE-OUTPUT-OF-tailpipe-cli-keygen"   # same value on every machine
+port = 47800
+
+[server]
+# Folder that peers can push into / pull from. Required for `tailpipe-cli serve` and the service.
+root = "D:/Share"
+allow_push = true
+allow_pull = true
+# Listen addresses. Empty = every Tailscale address (100.64.0.0/10, fd7a:115c:a1e0::/48).
+bind = []
+max_sessions = 2
+# Highest zstd level a pulling client may ask this machine to compress with.
+max_zstd_level = 9
+
+[transfer]
+slab_size_mib = 4        # solid-block size; consider 8 on fast links with spare RAM
+data_streams = 4         # parallel TCP streams; raise to 6-8 when RTT > 50 ms
+socket_buf_mib = 8       # SO_SNDBUF / SO_RCVBUF
+zstd_level = 1           # raise to 3 when the link is <= 200 Mbps
+zstd_workers = 4
+disk_workers = 4
+reader_threads = 2
+max_pool_slabs_tx = 64   # sender memory = 64 x slab
+max_pool_slabs_rx = 96   # receiver memory = 96 x slab
+heartbeat_timeout_s = 10
+mtime_tolerance_ms = 0   # set to 2000 for FAT/exFAT destinations
+
+[log]
+file = ""                # service log; empty = tailpipe.log next to this file
+verbose = false

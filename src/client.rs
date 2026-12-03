@@ -1,0 +1,345 @@
+//! `tailpipe-cli push` / `tailpipe-cli pull`: the client side. The client always opens the control and
+//! data connections; `Op` decides which side sends the files.
+
+use anyhow::{Context, Result, bail};
+use std::net::{SocketAddr, TcpStream};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crate::abort::{Abort, Slot};
+use crate::auth;
+use crate::config::Config;
+use crate::conflict::OnConflict;
+use crate::conns::{Dialer, RecvConns, SendConns};
+use crate::control::Control;
+use crate::manifest;
+use crate::net;
+use crate::pathutil;
+use crate::proto::{
+    Hello, HelloAck, Msg, PROTO_VER, SESSION_FID, client_flag, file_status, op, read_msg, read_msg_pre_auth, status,
+    write_msg,
+};
+use crate::receiver::RecvConflicts;
+use crate::session::{self, Params, Summary};
+use crate::telemetry::{Stats, Ui};
+
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+/// A listing is at most `LIST_LIMIT` entries in batches, plus a truncation note.
+const MAX_LIST_MESSAGES: usize = 1000;
+
+/// Per-run overrides of `[transfer]` settings, plus hooks for an embedding UI.
+#[derive(Clone, Default)]
+pub struct Options {
+    pub streams: Option<u8>,
+    pub zstd_level: Option<u8>,
+    pub slab_mib: Option<u32>,
+    pub ui: Option<Ui>,
+    /// Counters the caller can read while the transfer runs.
+    pub stats: Option<Arc<Stats>>,
+    /// Lets the caller cancel the transfer (`trigger`); the reason becomes the error.
+    pub abort: Option<Abort>,
+    /// Same-name files with different content: overwrite (default), skip, or ask.
+    pub on_conflict: OnConflict,
+    /// While the server answers BUSY, retry the handshake (every 300 ms) for this long,
+    /// counted from the first BUSY. The local tree is not enumerated again.
+    pub busy_retry: Option<Duration>,
+    pub debug_drop_stream_after: Option<u64>,
+    pub debug_abort_after_acks: Option<u64>,
+}
+
+impl Options {
+    fn apply(&self, cfg: &Config) -> Result<Config> {
+        let mut c = cfg.clone();
+        if let Some(v) = self.streams {
+            c.transfer.data_streams = v;
+        }
+        if let Some(v) = self.zstd_level {
+            c.transfer.zstd_level = v;
+        }
+        if let Some(v) = self.slab_mib {
+            c.transfer.slab_size_mib = v;
+        }
+        c.transfer.debug_drop_stream_after = self.debug_drop_stream_after;
+        c.transfer.debug_abort_after_acks = self.debug_abort_after_acks;
+        c.transfer.validate()?;
+        c.psk_bytes()?;
+        Ok(c)
+    }
+}
+
+struct Connected {
+    ctrl: Control,
+    dialer: Dialer,
+    params: Params,
+    abort: Abort,
+}
+
+/// Error for a transfer whose abort was triggered before it started.
+fn check_cancelled(ab: &Abort) -> Result<()> {
+    if ab.is_set() {
+        bail!("{}", ab.reason().unwrap_or_else(|| "cancelled by the user".into()));
+    }
+    Ok(())
+}
+
+/// The server said no during the handshake (bad path, wrong key, busy, …). Callers that
+/// show their own text (the GUI) downcast the `anyhow::Error` to this.
+#[derive(Debug, Clone)]
+pub struct Refused {
+    pub host: String,
+    pub status: u8,
+    pub message: String,
+}
+
+impl Refused {
+    /// A server from before an operation existed answers it this way.
+    pub fn is_old_server(&self) -> bool {
+        self.status == status::INTERNAL && self.message.starts_with("unknown operation")
+    }
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} refused the session: {} ({})", self.host, status::name(self.status), self.message)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// The server accepted the session but could not prove that it knows this machine's
+/// pre-shared key: a different key, or something that is not a Tailpipe server. Nothing was
+/// sent to it. Callers that show their own text (the GUI) downcast the `anyhow::Error` to this.
+#[derive(Debug, Clone)]
+pub struct ServerUnverified {
+    pub host: String,
+}
+
+impl std::fmt::Display for ServerUnverified {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} could not prove it has the same pre-shared key as this machine (different keys, or not a Tailpipe server); nothing was sent",
+            self.host
+        )
+    }
+}
+
+impl std::error::Error for ServerUnverified {}
+
+/// Connect, send HELLO, answer the challenge, check the server's proof and return the
+/// accepted HELLO_ACK. `ab` cancels the connect and the handshake at once.
+fn handshake(cfg: &Config, host: &str, hello: Hello, ab: &Abort) -> Result<(TcpStream, SocketAddr, HelloAck)> {
+    let psk = cfg.psk_bytes()?;
+    let addr: SocketAddr = net::resolve_peer(host, cfg.port, cfg.dev.allow_loopback)?;
+    let mut s = net::connect_abortable(addr, cfg.transfer.socket_buf(), Duration::from_secs(10), ab)?;
+    ab.register(Slot::Handshake, &s);
+    let res = authenticate(&mut s, &psk, host, addr, hello);
+    // From here on the socket is the control connection, which `Control` closes itself
+    // (after telling the server why, if the session fails).
+    ab.deregister(Slot::Handshake);
+    check_cancelled(ab)?;
+    let ack = res?;
+    Ok((s, addr, ack))
+}
+
+fn authenticate(s: &mut TcpStream, psk: &[u8], host: &str, addr: SocketAddr, hello: Hello) -> Result<HelloAck> {
+    net::tune_control(s)?;
+    s.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
+    s.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
+    write_msg(s, &Msg::Hello(hello))?;
+    let mut nonces: Option<([u8; 32], [u8; 32])> = None;
+    let ack = loop {
+        match read_msg_pre_auth(s).with_context(|| format!("handshake with {addr}"))? {
+            Msg::AuthChallenge(server_nonce) if nonces.is_none() => {
+                let client_nonce: [u8; 32] = auth::random_bytes();
+                let mac = auth::respond(psk, &server_nonce, &client_nonce);
+                write_msg(s, &Msg::AuthResponse { nonce: client_nonce, mac })?;
+                nonces = Some((server_nonce, client_nonce));
+            }
+            Msg::HelloAck(a) => break a,
+            m => bail!("unexpected {} during the handshake", m.type_name()),
+        }
+    };
+    if ack.status != status::OK {
+        return Err(Refused { host: host.to_string(), status: ack.status, message: ack.message }.into());
+    }
+    let proven = match (nonces, &ack.proof) {
+        (Some((sn, cn)), Some(proof)) => auth::verify_server(psk, &sn, &cn, &ack.signed_bytes(), proof),
+        _ => false,
+    };
+    if !proven {
+        net::shutdown_now(s);
+        return Err(ServerUnverified { host: host.to_string() }.into());
+    }
+    Ok(ack)
+}
+
+fn connect(cfg: &Config, host: &str, operation: u8, remote: &str, opts: &Options, flags: u32) -> Result<Connected> {
+    let abort = opts.abort.clone().unwrap_or_default();
+    check_cancelled(&abort)?;
+    let ui = opts.ui.unwrap_or(Ui::Console);
+    let t = &cfg.transfer;
+    let hello = Hello {
+        proto_ver: PROTO_VER,
+        slab_size: t.slab_size_mib << 20,
+        streams: t.data_streams,
+        zstd_level: t.zstd_level,
+        client_flags: flags,
+        op: operation,
+        namespace: String::new(),
+        path: remote.to_string(),
+    };
+    let mut first_busy: Option<Instant> = None;
+    let (s, addr, ack) = loop {
+        match handshake(cfg, host, hello.clone(), &abort) {
+            Err(e)
+                if e.downcast_ref::<Refused>().is_some_and(|r| r.status == status::BUSY)
+                    && opts.busy_retry.is_some_and(|w| first_busy.get_or_insert_with(Instant::now).elapsed() < w) =>
+            {
+                abort.sleep(Duration::from_millis(300))?;
+            }
+            r => break r?,
+        }
+    };
+    if !(1 << 20..=16 << 20).contains(&ack.slab_size) || !(1..=8).contains(&ack.streams) {
+        bail!("server proposed invalid parameters (slab {}, streams {})", ack.slab_size, ack.streams);
+    }
+    s.set_read_timeout(None)?;
+    s.set_write_timeout(Some(crate::conns::DATA_WRITE_TIMEOUT))?;
+    check_cancelled(&abort)?;
+    let ctrl = Control::spawn(s, abort.clone(), Duration::from_secs(t.heartbeat_timeout_s))?;
+    let dialer = Dialer { addr, session_id: ack.session_id, sockbuf: t.socket_buf(), abort: abort.clone() };
+    let params = Params {
+        slab: ack.slab_size as usize,
+        streams: ack.streams,
+        zstd_level: t.zstd_level as i32,
+        t: t.clone(),
+        ui,
+        label: if operation == op::PUSH { "push".into() } else { "pull".into() },
+        stats: opts.stats.clone().unwrap_or_default(),
+    };
+    log::info!("connected to {host} ({addr}): slab {} MiB, {} streams", ack.slab_size >> 20, ack.streams);
+    Ok(Connected { ctrl, dialer, params, abort })
+}
+
+/// Upload `source` (file or folder; trailing separator = folder contents) to `remote_dir`
+/// below the server's shared folder.
+pub fn push(cfg: &Config, source: &str, host: &str, remote_dir: &str, opts: &Options) -> Result<Summary> {
+    let cfg = opts.apply(cfg)?;
+    check_cancelled(&opts.abort.clone().unwrap_or_default())?;
+    let (src, contents_only) = pathutil::local_source(source)?;
+    let en = manifest::enumerate(&src, contents_only)?;
+    for w in &en.warnings {
+        log::warn!("{w}");
+    }
+    log::info!(
+        "{} files, {} in {}",
+        en.file_count(),
+        crate::telemetry::fmt_bytes(en.total_bytes()),
+        pathutil::display(&src)
+    );
+    let flags = if opts.on_conflict.asks() { client_flag::ASK_CONFLICTS } else { 0 };
+    let c = connect(&cfg, host, op::PUSH, remote_dir, opts, flags)?;
+    let res = crate::sender::run(
+        &c.ctrl,
+        SendConns::Dial(c.dialer),
+        en.entries,
+        en.warnings,
+        &c.params,
+        &c.abort,
+        &opts.on_conflict,
+    );
+    session::close(c.ctrl, &res);
+    res
+}
+
+/// Download `remote` (file or folder below the server's shared folder) into `local_dir`.
+pub fn pull(cfg: &Config, host: &str, remote: &str, local_dir: &str, opts: &Options) -> Result<Summary> {
+    let cfg = opts.apply(cfg)?;
+    let dir = PathBuf::from(local_dir);
+    std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+    let base = crate::receiver::ReceiveDirectory::root(&dir).with_context(|| format!("open {}", dir.display()))?;
+    let c = connect(&cfg, host, op::PULL, remote, opts, 0)?;
+    let mode = RecvConflicts::Local(opts.on_conflict.clone());
+    let res = crate::receiver::run_at(&c.ctrl, RecvConns::Dial(c.dialer), base, &c.params, &c.abort, mode);
+    session::close(c.ctrl, &res);
+    res
+}
+
+/// One child of a remote folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteEntry {
+    pub name: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub mtime_ns: i64,
+}
+
+/// A remote folder's direct children, folders first. `total > entries.len()` means the
+/// server cut the list short.
+#[derive(Debug, Clone)]
+pub struct Listing {
+    pub entries: Vec<RemoteEntry>,
+    pub total: u64,
+    /// The server's identity (`tailpipe/<version>`).
+    pub server: String,
+}
+
+/// List the direct children of `path` (below the server's shared folder; "" = the root).
+pub fn list(cfg: &Config, host: &str, path: &str) -> Result<Listing> {
+    let t = &cfg.transfer;
+    let hello = Hello {
+        proto_ver: PROTO_VER,
+        slab_size: t.slab_size_mib << 20,
+        streams: t.data_streams,
+        zstd_level: t.zstd_level,
+        client_flags: 0,
+        op: op::LIST,
+        namespace: String::new(),
+        path: path.to_string(),
+    };
+    let (mut s, addr, ack) = handshake(cfg, host, hello, &Abort::new())?;
+    let mut entries = Vec::new();
+    let mut total = None;
+    let mut messages = 0usize;
+    loop {
+        messages += 1;
+        if messages > MAX_LIST_MESSAGES {
+            bail!("{host} sent a listing of more than {MAX_LIST_MESSAGES} messages");
+        }
+        match read_msg(&mut s).with_context(|| format!("listing from {addr}"))? {
+            Msg::Manifest { is_final, entries: batch, .. } => {
+                if entries.len() + batch.len() > crate::server::LIST_LIMIT {
+                    bail!("{host} sent a listing of more than {} entries", crate::server::LIST_LIMIT);
+                }
+                for e in batch {
+                    let bad =
+                        e.rel_path.is_empty() || e.rel_path.contains('/') || e.rel_path == "." || e.rel_path == "..";
+                    if bad {
+                        log::warn!("ignored listing entry {:?} from {host}", e.rel_path);
+                        continue;
+                    }
+                    entries.push(RemoteEntry {
+                        is_dir: e.is_dir(),
+                        name: e.rel_path,
+                        size: e.size,
+                        mtime_ns: e.mtime_ns,
+                    });
+                }
+                if is_final {
+                    break;
+                }
+            }
+            Msg::FileResult { file_id: SESSION_FID, status: file_status::OK, message }
+                if message.starts_with("truncated:") =>
+            {
+                total = message["truncated:".len()..].parse::<u64>().ok();
+            }
+            Msg::FileResult { file_id: SESSION_FID, message, .. } => bail!("{host} could not list {path:?}: {message}"),
+            m => bail!("unexpected {} in a listing", m.type_name()),
+        }
+    }
+    let total = total.unwrap_or(entries.len() as u64).max(entries.len() as u64);
+    Ok(Listing { entries, total, server: ack.message })
+}

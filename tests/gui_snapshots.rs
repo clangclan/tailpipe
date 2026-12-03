@@ -1,0 +1,373 @@
+//! Pictures of the window, drawn with a fixed fake PC, a fake peer share and fake devices.
+//! Refresh them with `UPDATE_SNAPSHOTS=1 cargo test --test gui_snapshots`.
+#![cfg(windows)]
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use eframe::egui;
+use egui_kittest::Harness;
+use tailpipe::config::Config;
+use tailpipe::conflict::Conflict;
+use tailpipe::devices::Device;
+use tailpipe::gui::app::{App, Parts, View};
+use tailpipe::gui::devices_panel::{Peer, Update};
+use tailpipe::gui::queue::{ConflictAsk, Direction, JobSpec, JobState, JobView};
+use tailpipe::gui::settings::{Mode, SvcState};
+use tailpipe::gui::setup::{Prefill, Startup};
+use tailpipe::gui::source::{Dir, Entry, Source};
+use tailpipe::gui::tree::{NodeIcon, PathStyle, RootSpec};
+use tailpipe::install::{Installed, Share};
+use tailpipe::session::Summary;
+
+/// 2026-11-26 09:30 UTC.
+const T: i64 = 1_795_685_400_000_000_000;
+const SIZE: [f32; 2] = [1180.0, 760.0];
+
+fn d(name: &str) -> Entry {
+    Entry { name: name.into(), is_dir: true, size: 0, mtime_ns: T }
+}
+fn f(name: &str, size: u64) -> Entry {
+    Entry { name: name.into(), is_dir: false, size, mtime_ns: T + (size as i64 % 5_000) * 1_000_000_000 }
+}
+fn dir(entries: Vec<Entry>) -> anyhow::Result<Dir> {
+    let total = entries.len() as u64;
+    Ok(Dir { entries, total })
+}
+
+/// This PC.
+struct FakeDisk;
+
+impl Source for FakeDisk {
+    fn list(&self, path: &str) -> anyhow::Result<Dir> {
+        dir(match path {
+            r"C:\Users\me\Desktop" => vec![d("backup"), d("새 폴더"), f("메모.txt", 1_204)],
+            r"C:\Users\me\Desktop\backup" => vec![d("2025"), d("2026"), f("목록.xlsx", 48_210)],
+            r"C:\Users\me\Desktop\backup\2026" => {
+                vec![d("사진"), d("영상"), f("가족 여행 2026.zip", 3_221_225_472), f("보고서 최종.pdf", 2_457_600)]
+            }
+            r"C:\Users\me\Desktop\backup\2026\사진" => {
+                vec![f("IMG_0001.jpg", 4_823_449), f("IMG_0002.jpg", 5_102_118), f("IMG_0003.HEIC", 2_201_800)]
+            }
+            r"D:\" => anyhow::bail!("장치가 준비되지 않았습니다"),
+            _ => vec![],
+        })
+    }
+    fn label(&self) -> String {
+        "내 PC".into()
+    }
+}
+
+/// The peer's shared folder.
+struct FakeShare;
+
+impl Source for FakeShare {
+    fn list(&self, path: &str) -> anyhow::Result<Dir> {
+        dir(match path {
+            "" => vec![d("backup"), d("공유 문서"), d("영상"), f("readme.txt", 2_310)],
+            "backup" => vec![d("2025"), d("2026"), f("목록.xlsx", 48_210)],
+            "backup/2026" => vec![
+                d("사진"),
+                d("영상 편집본"),
+                f("가족 여행 2026.zip", 3_221_225_472),
+                f("보고서 최종.pdf", 2_457_600),
+                f("세금 정산 자료 (최종 수정본, 인쇄용) 2026년 2월.hwp", 912_384),
+            ],
+            "backup/2026/사진" => vec![d("images")],
+            _ => vec![],
+        })
+    }
+    fn label(&self) -> String {
+        "HOME-NAS".into()
+    }
+}
+
+fn roots() -> Vec<RootSpec> {
+    let r = |label: &str, path: &str, icon| RootSpec {
+        label: label.into(),
+        path: path.into(),
+        icon,
+        style: PathStyle::Windows,
+    };
+    vec![
+        r("바탕 화면", r"C:\Users\me\Desktop", NodeIcon::Quick),
+        r("문서", r"C:\Users\me\Documents", NodeIcon::Quick),
+        r("로컬 디스크 (C:)", r"C:\", NodeIcon::Drive),
+        r("Data (D:)", r"D:\", NodeIcon::Drive),
+    ]
+}
+
+fn device(name: &str, ip: &str, os: &str, online: bool, is_self: bool) -> Device {
+    Device {
+        id: name.into(),
+        name: name.into(),
+        dns_name: format!("{}.tail1234.ts.net", name.to_lowercase()),
+        ip: Some(ip.parse().unwrap()),
+        os: os.into(),
+        online,
+        is_self,
+    }
+}
+
+fn app(ctx: &egui::Context) -> App {
+    let mut cfg = Config { psk: "3f9a".repeat(16), ..Default::default() };
+    cfg.server.root = r"D:\NAS".into();
+    let parts = Parts {
+        cfg,
+        config_path: PathBuf::from(r"C:\ProgramData\Tailpipe\tailpipe.toml"),
+        local: Arc::new(FakeDisk),
+        roots: roots(),
+        remote: Arc::new(|_: &Peer, _: &Config| Arc::new(FakeShare) as Arc<dyn Source>),
+        fetch_devices: false,
+        mode: Mode::Installed,
+        service: || SvcState::Running,
+    };
+    let mut app = App::with_parts(ctx, parts);
+    let devs = app.devices_mut();
+    devs.apply(Update::List(Ok(vec![
+        device("DESK-PC", "100.64.0.1", "windows", true, true),
+        device("HOME-NAS", "100.64.0.2", "windows", true, false),
+        device("거실-PC", "100.64.0.3", "windows", true, false),
+        device("phone", "100.64.0.4", "android", false, false),
+    ])));
+    devs.apply(Update::Probe { id: "HOME-NAS".into(), ok: true });
+    devs.apply(Update::Probe { id: "거실-PC".into(), ok: false });
+    app.preview_jobs(Vec::new());
+    app
+}
+
+fn harness(theme: egui::Theme, setup: impl FnOnce(&mut App)) -> Harness<'static, App> {
+    // The pictures were drawn in KST; draw times the same on any PC.
+    tailpipe::gui::fmt::set_time_zone(Some(9 * 3600));
+    let mut h = Harness::builder().with_size(SIZE).with_theme(theme).wgpu().build_eframe(|cc| app(&cc.egui_ctx));
+    setup(h.state_mut());
+    h.state_mut().settle();
+    h.run();
+    h
+}
+
+/// This PC with a file chosen on the left, the peer's 2026 folder chosen on the right.
+fn side_by_side(a: &mut App) {
+    for p in [r"C:\Users\me\Desktop", r"C:\Users\me\Desktop\backup", r"C:\Users\me\Desktop\backup\2026", r"D:\"] {
+        a.open_local(p);
+    }
+    let t = a.local_tree();
+    let pick = t.find(r"C:\Users\me\Desktop\backup\2026\보고서 최종.pdf").unwrap();
+    t.select(pick, Default::default());
+    a.select_device("HOME-NAS");
+    a.settle();
+    a.open_remote("backup");
+    a.open_remote("backup/2026");
+    let t = a.remote_tree().unwrap();
+    let pick = t.find("backup/2026").unwrap();
+    t.select(pick, Default::default());
+}
+
+#[test]
+fn snap_side_by_side() {
+    let mut h = harness(egui::Theme::Light, side_by_side);
+    h.snapshot("side_by_side");
+}
+
+/// The first start: no device chosen yet.
+#[test]
+fn snap_no_peer() {
+    let mut h = harness(egui::Theme::Light, |a| a.open_local(r"C:\Users\me\Desktop"));
+    h.snapshot("no_peer");
+}
+
+#[test]
+fn snap_dark_side_by_side() {
+    let mut h = harness(egui::Theme::Dark, side_by_side);
+    h.snapshot("dark_side_by_side");
+}
+
+#[test]
+fn snap_explorer() {
+    let mut h = harness(egui::Theme::Light, |a| {
+        a.set_view(View::Explorer);
+        a.select_device("HOME-NAS");
+        a.settle();
+        a.open_remote("backup");
+        a.open_remote("backup/2026");
+        a.browse("backup/2026");
+        a.settle();
+        a.table().unwrap().click(3, Default::default());
+    });
+    h.snapshot("explorer");
+}
+
+fn spec(dir: Direction, local: &str, remote: &str) -> JobSpec {
+    JobSpec { dir, host: "100.64.0.2".into(), host_label: "HOME-NAS".into(), local: local.into(), remote: remote.into() }
+}
+
+fn job(id: u64, spec: JobSpec, state: JobState) -> JobView {
+    JobView {
+        id,
+        spec,
+        state,
+        done_bytes: 0,
+        total_bytes: 0,
+        files_done: 0,
+        files_total: 0,
+        speed: 0.0,
+        eta: None,
+        summary: None,
+    }
+}
+
+fn summary(files: u64, bytes: u64, skipped: u64) -> Option<Arc<Summary>> {
+    Some(Arc::new(Summary {
+        files_transferred: files,
+        data_bytes: bytes,
+        files_skipped: skipped,
+        ..Default::default()
+    }))
+}
+
+fn queue_jobs() -> Vec<JobView> {
+    let mut done = job(1, spec(Direction::Push, r"C:\Users\me\Desktop\backup\2025", "backup"), JobState::Done);
+    done.summary = summary(1_284, 18_403_221_504, 12);
+    let mut partly = job(2, spec(Direction::Pull, r"D:\받은 파일", "공유 문서"), JobState::PartlyFailed);
+    let mut s = summary(57, 220_381_004, 0).unwrap();
+    Arc::make_mut(&mut s).failures = vec![
+        ("공유 문서/계약서 원본.pdf".into(), "다른 프로그램이 파일을 사용 중입니다".into()),
+        ("공유 문서/스캔/0012.tif".into(), "디스크 공간이 부족합니다".into()),
+    ];
+    partly.summary = Some(s);
+    let mut running = job(3, spec(Direction::Push, r"C:\Users\me\Desktop\backup\2026", "backup"), JobState::Running);
+    running.total_bytes = 3_252_000_000;
+    running.done_bytes = 2_048_000_000;
+    running.files_total = 214;
+    running.files_done = 131;
+    running.speed = 112_400_000.0;
+    running.eta = Some(Duration::from_secs(11));
+    let asking =
+        job(4, spec(Direction::Push, r"C:\Users\me\Documents\사진 정리", "backup/2026/사진"), JobState::NeedsAnswer);
+    let waiting = job(5, spec(Direction::Pull, r"D:\받은 파일", "영상"), JobState::Waiting);
+    let failed = job(
+        6,
+        spec(Direction::Push, r"C:\Users\me\Desktop\메모.txt", ""),
+        JobState::Failed("상대 기기에 연결할 수 없습니다. Tailpipe가 켜져 있는지 확인하세요.".into()),
+    );
+    vec![done, partly, running, asking, waiting, failed]
+}
+
+#[test]
+fn snap_queue_running() {
+    let mut h = harness(egui::Theme::Light, |a| {
+        side_by_side(a);
+        a.preview_jobs(queue_jobs());
+    });
+    h.snapshot("queue_running");
+}
+
+#[test]
+fn snap_conflict_dialog() {
+    let mut h = harness(egui::Theme::Light, |a| {
+        side_by_side(a);
+        a.preview_jobs(queue_jobs());
+        let c = |rel: &str, src_size, src_age_h: i64, dst_size, dst_age_h: i64| Conflict {
+            rel: rel.into(),
+            src_size,
+            src_mtime_ns: T - src_age_h * 3_600_000_000_000,
+            dst_size,
+            dst_mtime_ns: T - dst_age_h * 3_600_000_000_000,
+        };
+        a.ask(ConflictAsk {
+            job: 4,
+            host_label: "HOME-NAS".into(),
+            dir: Direction::Push,
+            conflicts: vec![
+                c("사진 정리/2026-01 제주/IMG_2041.jpg", 4_823_449, 2, 4_823_449, 300),
+                c("사진 정리/2026-01 제주/IMG_2042.jpg", 5_102_118, 2, 5_002_771, 300),
+                c("사진 정리/목록.xlsx", 48_210, 1, 47_100, 26),
+                c("사진 정리/설명.txt", 1_204, 900, 1_388, 4),
+                c(
+                    "사진 정리/2025-12 가족 모임/동영상/아주 긴 이름의 동영상 파일 - 거실에서 찍은 것 (원본).mp4",
+                    1_932_735_283,
+                    50,
+                    1_932_735_283,
+                    50,
+                ),
+            ],
+            reply: crossbeam_channel::bounded(1).0,
+        });
+    });
+    h.snapshot("conflict_dialog");
+}
+
+#[test]
+fn snap_settings_panel() {
+    let mut h = harness(egui::Theme::Light, |a| {
+        side_by_side(a);
+        a.open_settings(true);
+    });
+    h.snapshot("settings_panel");
+}
+
+const SETUP_SIZE: [f32; 2] = [720.0, 720.0];
+const DOWNLOADED: &str = r"C:\Users\me\Downloads\tailpipe.exe";
+
+fn root(startup: Startup) -> Harness<'static, tailpipe::gui::Root> {
+    let mut h = Harness::builder()
+        .with_size(SETUP_SIZE)
+        .with_theme(egui::Theme::Light)
+        .wgpu()
+        .build_eframe(|cc| tailpipe::gui::Root::new(cc, startup, PathBuf::from(DOWNLOADED)));
+    h.run();
+    h
+}
+
+/// First start on a PC that had the old `tsft` service: its key and folder are filled in.
+#[test]
+fn snap_setup_screen() {
+    let prefill = Prefill {
+        psk: Some("3f9a".repeat(16)),
+        share: Some(Share { root: r"D:\NAS".into(), allow_push: true, allow_pull: true }),
+        transfer: None,
+        legacy: Some(PathBuf::from(r"C:\tsft")),
+        kept: None,
+    };
+    root(Startup::Setup { prefill }).snapshot("setup_screen");
+}
+
+#[test]
+fn snap_update_offer() {
+    let installed =
+        Installed { exe: PathBuf::from(r"C:\Program Files\Tailpipe\tailpipe.exe"), version: "0.0.9".into() };
+    let plan = Ok(tailpipe::install::Plan {
+        psk: "3f9a".repeat(16),
+        share: None,
+        desktop_shortcut: true,
+        update: true,
+        transfer: None,
+    });
+    root(Startup::OfferUpdate { installed, plan }).snapshot("update_offer");
+}
+
+/// The form's own radios and checkboxes carry their labels, so screen readers and UI
+/// automation can find and press them.
+#[test]
+fn setup_marks_are_labelled() {
+    use egui_kittest::kittest::Queryable;
+    let mut h = root(Startup::Setup { prefill: Prefill::default() });
+    let _ = h.get_by_label("새로 만들기");
+    let _ = h.get_by_label("바탕 화면 바로 가기");
+    h.get_by_label("이 PC의 폴더를 다른 PC와 공유").click();
+    h.run();
+    let _ = h.get_by_label("올리기 허용");
+}
+
+/// The settings panel's share switch is a labelled check box, not an anonymous shape.
+#[test]
+fn settings_switch_is_labelled() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    let h = harness(egui::Theme::Light, |a| {
+        side_by_side(a);
+        a.open_settings(false);
+    });
+    let _ = h.get_by_role_and_label(Role::CheckBox, "이 PC 공유");
+}

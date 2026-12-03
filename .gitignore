@@ -1,0 +1,7 @@
+/target
+*.exe
+*.pdb
+*.log
+# Real configs contain the pre-shared key.
+tailpipe.toml
+/.superpowers/

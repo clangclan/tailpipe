@@ -1,0 +1,790 @@
+//! The settings panel, and the form pieces the setup screen shares with it.
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use crossbeam_channel::{Receiver, TryRecvError, bounded};
+use eframe::egui::{self, Align, Id, Layout, Margin, Response, RichText, Stroke, Ui, ViewportCommand, vec2};
+use egui_phosphor::regular as icon;
+
+use super::app::App;
+use super::paint;
+use super::setup::{BAD_KEY, NO_FOLDER, psk_valid};
+use super::theme::Palette;
+use crate::config::Config;
+use crate::install::{AdminResult, result_path};
+
+/// State of the Windows service that shares this PC's folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SvcState {
+    Running,
+    Stopped,
+    Missing,
+}
+
+/// Ask Windows about the Tailpipe service.
+pub fn probe_service() -> SvcState {
+    use windows_service::service::ServiceState;
+    match crate::service::query(crate::service::SERVICE_NAME) {
+        Some(ServiceState::Running) => SvcState::Running,
+        Some(_) => SvcState::Stopped,
+        None => SvcState::Missing,
+    }
+}
+
+/// A folder dialog on its own thread (the dialog blocks until it closes).
+#[derive(Default)]
+pub struct FolderPicker {
+    rx: Option<Receiver<Option<PathBuf>>>,
+}
+
+impl FolderPicker {
+    pub fn open(&mut self, ctx: &egui::Context, title: &'static str, start: &str) {
+        if self.rx.is_some() {
+            return;
+        }
+        let (tx, rx) = bounded(1);
+        let (ctx, start) = (ctx.clone(), PathBuf::from(start.trim()));
+        let spawned = std::thread::Builder::new().name("folder-dialog".into()).spawn(move || {
+            let mut d = rfd::FileDialog::new().set_title(title);
+            if start.is_dir() {
+                d = d.set_directory(&start);
+            }
+            let _ = tx.send(d.pick_folder());
+            ctx.request_repaint();
+        });
+        if spawned.is_ok() {
+            self.rx = Some(rx);
+        }
+    }
+
+    pub fn busy(&self) -> bool {
+        self.rx.is_some()
+    }
+
+    /// The folder chosen, once the dialog has closed with one.
+    pub fn take(&mut self) -> Option<PathBuf> {
+        let got = match self.rx.as_ref()?.try_recv() {
+            Err(TryRecvError::Empty) => return None,
+            Ok(p) => p,
+            Err(TryRecvError::Disconnected) => None,
+        };
+        self.rx = None;
+        got
+    }
+}
+
+/// The folder to share and what other PCs may do with it.
+pub fn share_fields(ui: &mut Ui, pal: &Palette, id: Id, share: &mut ShareForm, picker: &mut FolderPicker) {
+    if let Some(p) = picker.take() {
+        share.root = p.display().to_string();
+    }
+    ui.horizontal(|ui| {
+        let w = ui.available_width() - 44.0;
+        paint::input(ui, pal, id, &mut share.root, "공유할 폴더", w);
+        let b = egui::Button::new(RichText::new(icon::FOLDER_OPEN).size(16.0)).min_size(vec2(36.0, 28.0));
+        if ui.add_enabled(!picker.busy(), b).on_hover_text("폴더 고르기").clicked() {
+            picker.open(ui.ctx(), "공유할 폴더 고르기", &share.root);
+        }
+    });
+    ui.horizontal(|ui| {
+        paint::checkbox(ui, pal, &mut share.allow_push, "올리기 허용");
+        ui.add_space(14.0);
+        paint::checkbox(ui, pal, &mut share.allow_pull, "내려받기 허용");
+    });
+}
+
+/// A key field, masked unless `show`, with the button that shows it, and the format check.
+pub fn key_input(ui: &mut Ui, pal: &Palette, id: Id, text: &mut String, show: &mut bool) -> Response {
+    let r = ui
+        .horizontal(|ui| {
+            let w = ui.available_width() - 34.0;
+            let r = paint::input_masked(ui, pal, id, text, "다른 PC의 연결 키를 붙여 넣으세요", w, !*show);
+            let (glyph, tip) = if *show { (icon::EYE_SLASH, "키 가리기") } else { (icon::EYE, "키 보기") };
+            if ui.add(paint::icon_button(glyph)).on_hover_text(tip).clicked() {
+                *show = !*show;
+            }
+            r
+        })
+        .inner;
+    if !text.trim().is_empty() && !psk_valid(text) {
+        ui.label(RichText::new(BAD_KEY).size(12.5).color(pal.danger));
+    }
+    r
+}
+
+/// A new file name for an `admin` command in this user's temp folder, with a random part so
+/// that it cannot be guessed ahead.
+pub fn temp_file(stem: &str, ext: &str) -> PathBuf {
+    let tag = hex::encode(crate::auth::random_bytes::<12>());
+    std::env::temp_dir().join(format!("tailpipe-{stem}-{tag}.{ext}"))
+}
+
+/// Write `data` to a new [`temp_file`] (never one that already exists). The elevated command
+/// deletes it as soon as it has read it; [`run_admin`] removes it too.
+pub fn write_temp(stem: &str, ext: &str, data: &[u8]) -> Result<PathBuf, String> {
+    use std::io::Write;
+    let file = temp_file(stem, ext);
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&file)
+        .map_err(|e| format!("{}: {e}", file.display()))?;
+    if let Err(e) = f.write_all(data) {
+        drop(f);
+        let _ = std::fs::remove_file(&file);
+        return Err(format!("{}: {e}", file.display()));
+    }
+    Ok(file)
+}
+
+/// The key as shown when it is not hidden: lines of 32 characters, whatever its length.
+pub fn key_lines(key: &str) -> String {
+    let chars: Vec<char> = key.trim().chars().collect();
+    chars.chunks(32).map(|c| c.iter().collect::<String>()).collect::<Vec<_>>().join("\n")
+}
+
+/// Run `exe admin …` as administrator (one UAC prompt), wait, and read the result it leaves
+/// next to `input`. Both files are removed. `Ok` carries the notes for the user.
+pub fn run_admin(exe: &Path, args: Vec<OsString>, input: &Path) -> Result<Vec<String>, String> {
+    let res = crate::elevate::run_as_admin(exe, &args);
+    let out = result_path(input);
+    let result: Option<AdminResult> = std::fs::read_to_string(&out).ok().and_then(|t| serde_json::from_str(&t).ok());
+    let _ = std::fs::remove_file(input);
+    let _ = std::fs::remove_file(&out);
+    match (res, result) {
+        (Err(e), _) if e.to_string().contains("UAC was declined") => {
+            Err("관리자 권한 확인을 취소해서 진행하지 않았습니다.".into())
+        }
+        (Err(e), _) => Err(format!("{e:#}")),
+        (Ok(_), Some(r)) if r.ok => Ok(r.notes),
+        (Ok(_), Some(r)) => Err(r.error.unwrap_or_else(|| "알 수 없는 오류".into())),
+        (Ok(code), None) => Err(format!("관리자 작업이 결과를 남기지 않았습니다 (종료 코드 {code}).")),
+    }
+}
+
+/// What an `admin` command answered: notes for the user, or why it failed.
+pub type AdminOutcome = Result<Vec<String>, String>;
+
+/// The "share a folder of this PC" answers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShareForm {
+    pub on: bool,
+    pub root: String,
+    pub allow_push: bool,
+    pub allow_pull: bool,
+}
+
+impl ShareForm {
+    /// The shared folder, if one is chosen.
+    pub fn to_share(&self) -> Option<crate::install::Share> {
+        let root = self.root.trim();
+        (!root.is_empty()).then(|| crate::install::Share {
+            root: root.to_string(),
+            allow_push: self.allow_push,
+            allow_pull: self.allow_pull,
+        })
+    }
+}
+
+/// Where settings are written: the installed config (through UAC) or the file next to the exe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Installed,
+    Portable,
+}
+
+impl Mode {
+    /// `Installed` for the machine-wide config, `Portable` for any other file.
+    pub fn of(config_path: &std::path::Path) -> Mode {
+        if config_path == crate::config::program_data_path() { Mode::Installed } else { Mode::Portable }
+    }
+}
+
+/// The settings that the panel edits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettingsForm {
+    pub psk: String,
+    pub share: ShareForm,
+    pub streams: u8,
+    pub zstd: u8,
+    pub slab_mib: u32,
+}
+
+impl SettingsForm {
+    /// From `cfg`; `sharing` = the service is installed.
+    pub fn from_config(cfg: &crate::config::Config, sharing: bool) -> SettingsForm {
+        SettingsForm {
+            psk: cfg.psk.clone(),
+            share: ShareForm {
+                on: sharing,
+                root: cfg.server.root.clone(),
+                allow_push: cfg.server.allow_push,
+                allow_pull: cfg.server.allow_pull,
+            },
+            streams: cfg.transfer.data_streams,
+            zstd: cfg.transfer.zstd_level,
+            slab_mib: cfg.transfer.slab_size_mib,
+        }
+    }
+
+    /// `base` with this form's values.
+    pub fn apply_to(&self, base: &crate::config::Config) -> crate::config::Config {
+        let mut c = base.clone();
+        c.psk = self.psk.trim().to_string();
+        c.server.root = self.share.root.trim().to_string();
+        c.server.allow_push = self.share.allow_push;
+        c.server.allow_pull = self.share.allow_pull;
+        c.transfer.data_streams = self.streams;
+        c.transfer.zstd_level = self.zstd;
+        c.transfer.slab_size_mib = self.slab_mib;
+        c
+    }
+
+    /// Why the form cannot be applied yet, if it cannot.
+    pub fn check(&self) -> Result<(), &'static str> {
+        if !psk_valid(&self.psk) {
+            return Err(BAD_KEY);
+        }
+        if self.share.on && self.share.to_share().is_none() {
+            return Err(NO_FOLDER);
+        }
+        Ok(())
+    }
+}
+
+/// A question the panel is asking before it acts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Confirm {
+    NewKey,
+    Remove,
+}
+
+/// What the panel asks the window to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Act {
+    Close,
+    Apply,
+    OpenLog,
+    Remove,
+}
+
+/// Facts the panel shows but does not change.
+struct Info {
+    mode: Mode,
+    config: PathBuf,
+    log: PathBuf,
+}
+
+/// The settings panel's state while it is open (and while an apply runs).
+pub struct SettingsPanel {
+    pub form: SettingsForm,
+    /// What is in effect now.
+    applied: SettingsForm,
+    /// 전송 고급 is unfolded.
+    pub advanced: bool,
+    show_key: bool,
+    /// The paste field, while it is open.
+    paste: Option<String>,
+    show_paste: bool,
+    confirm: Option<Confirm>,
+    picker: FolderPicker,
+    svc: SvcState,
+    svc_at: Instant,
+    /// A running apply and the config it writes; the result carries notes for the user.
+    applying: Option<(Receiver<AdminOutcome>, Config)>,
+    /// The outcome of the last action: (ok, text).
+    msg: Option<(bool, String)>,
+}
+
+impl SettingsPanel {
+    pub fn new(cfg: &Config, mode: Mode, svc: SvcState) -> SettingsPanel {
+        let form = SettingsForm::from_config(cfg, mode == Mode::Installed && svc != SvcState::Missing);
+        SettingsPanel {
+            applied: form.clone(),
+            form,
+            advanced: false,
+            show_key: false,
+            paste: None,
+            show_paste: false,
+            confirm: None,
+            picker: FolderPicker::default(),
+            svc,
+            svc_at: Instant::now(),
+            applying: None,
+            msg: None,
+        }
+    }
+
+    pub fn busy(&self) -> bool {
+        self.applying.is_some()
+    }
+
+    fn show(&mut self, ui: &mut Ui, pal: &Palette, info: &Info) -> Option<Act> {
+        let mut act = None;
+        egui::Sides::new().height(30.0).show(
+            ui,
+            |ui| ui.label(RichText::new("설정").size(17.0).strong().color(pal.text)),
+            |ui| {
+                if ui.add(paint::icon_button(icon::X)).on_hover_text("닫기").clicked() {
+                    act = Some(Act::Close);
+                }
+            },
+        );
+        paint::rule(ui, pal);
+        let busy = self.busy();
+        ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+            self.footer(ui, pal, info, &mut act);
+            paint::rule(ui, pal);
+            ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                egui::ScrollArea::vertical().id_salt("settings-body").auto_shrink([false, false]).show(ui, |ui| {
+                    ui.set_width(ui.available_width() - 6.0);
+                    ui.add_enabled_ui(!busy, |ui| {
+                        self.key_section(ui, pal);
+                        ui.add_space(14.0);
+                        self.share_section(ui, pal, info, &mut act);
+                        ui.add_space(14.0);
+                        self.advanced_section(ui, pal);
+                        ui.add_space(14.0);
+                        self.info_section(ui, pal, info, &mut act);
+                    });
+                });
+            });
+        });
+        act
+    }
+
+    fn key_section(&mut self, ui: &mut Ui, pal: &Palette) {
+        paint::section(ui, pal, "연결 키");
+        if let Some(text) = &mut self.paste {
+            key_input(ui, pal, Id::new("settings-paste-key"), text, &mut self.show_paste);
+            let ok = psk_valid(text);
+            let (mut keep, mut drop) = (false, false);
+            ui.horizontal(|ui| {
+                keep = ui.add_enabled(ok, paint::primary("이 키 쓰기", pal)).clicked();
+                drop = ui.button("취소").clicked();
+            });
+            if keep {
+                self.form.psk = text.trim().to_lowercase();
+            }
+            if keep || drop {
+                self.paste = None;
+            }
+        } else {
+            let shown = if self.show_key && !self.form.psk.trim().is_empty() {
+                key_lines(&self.form.psk)
+            } else {
+                "●".repeat(24)
+            };
+            ui.horizontal(|ui| {
+                egui::Frame::new()
+                    .fill(pal.panel)
+                    .stroke(Stroke::new(1.0, pal.border))
+                    .corner_radius(6)
+                    .inner_margin(Margin::symmetric(8, 5))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width() - 52.0);
+                        ui.label(RichText::new(shown).monospace().size(12.5).color(pal.text));
+                    });
+                let (glyph, tip) =
+                    if self.show_key { (icon::EYE_SLASH, "키 가리기") } else { (icon::EYE, "키 보기") };
+                if ui.add(paint::icon_button(glyph)).on_hover_text(tip).clicked() {
+                    self.show_key = !self.show_key;
+                }
+            });
+            ui.horizontal(|ui| {
+                if ui.button(format!("{} 복사", icon::COPY)).clicked() {
+                    ui.ctx().copy_text(self.form.psk.trim().to_string());
+                    self.msg = Some((true, "연결 키를 복사했습니다.".into()));
+                }
+                if ui.button(format!("{} 붙여넣기", icon::CLIPBOARD_TEXT)).clicked() {
+                    self.paste = Some(String::new());
+                    self.confirm = None;
+                }
+                if ui.button(format!("{} 새로 만들기", icon::KEY)).clicked() {
+                    self.confirm = Some(Confirm::NewKey);
+                }
+            });
+        }
+        if self.confirm == Some(Confirm::NewKey) {
+            let text = "새 키를 만들면 다른 PC들도 모두 이 새 키로 바꿔야 서로 주고받을 수 있습니다.";
+            paint::notice(ui, pal, icon::WARNING, pal.danger, text);
+            ui.horizontal(|ui| {
+                if ui.add(paint::primary("새 키 만들기", pal)).clicked() {
+                    self.form.psk = crate::config::generate_psk();
+                    self.show_key = true;
+                    self.confirm = None;
+                }
+                if ui.button("취소").clicked() {
+                    self.confirm = None;
+                }
+            });
+        }
+        paint::help(ui, pal, "같은 키를 쓰는 PC끼리만 파일을 주고받을 수 있습니다.");
+    }
+
+    fn share_section(&mut self, ui: &mut Ui, pal: &Palette, info: &Info, act: &mut Option<Act>) {
+        let portable = info.mode == Mode::Portable;
+        egui::Sides::new().height(26.0).show(
+            ui,
+            |ui| paint::section(ui, pal, "이 PC 공유"),
+            |ui| {
+                ui.add_enabled_ui(!portable, |ui| paint::toggle(ui, pal, &mut self.form.share.on, "이 PC 공유"));
+            },
+        );
+        if portable {
+            paint::help(ui, pal, "공유는 설치한 뒤에 켤 수 있습니다.");
+            return;
+        }
+        let (state, color, hollow) = match self.svc {
+            SvcState::Running => ("실행 중", pal.ok, false),
+            SvcState::Stopped => ("중지됨", pal.danger, false),
+            SvcState::Missing => ("설치 안 됨", pal.muted, true),
+        };
+        ui.horizontal(|ui| {
+            let (r, _) = ui.allocate_exact_size(vec2(10.0, 18.0), egui::Sense::hover());
+            paint::dot(ui, r.center(), color, hollow);
+            ui.label(RichText::new(format!("서비스 {state}")).size(13.0).color(pal.muted));
+        });
+        if self.form.share.on {
+            share_fields(ui, pal, Id::new("settings-share-root"), &mut self.form.share, &mut self.picker);
+            paint::help(ui, pal, "다른 PC가 이 폴더로 보내거나(올리기) 이 폴더에서 받을(내려받기) 수 있습니다.");
+        } else {
+            paint::help(ui, pal, "켜면 다른 PC가 이 PC의 폴더와 파일을 주고받을 수 있습니다.");
+        }
+        if ui.button(format!("{} 로그 열기", icon::FILE_TEXT)).clicked() {
+            *act = Some(Act::OpenLog);
+        }
+    }
+
+    fn advanced_section(&mut self, ui: &mut Ui, pal: &Palette) {
+        let caret = if self.advanced { icon::CARET_DOWN } else { icon::CARET_RIGHT };
+        let title = RichText::new(format!("{caret}  전송 고급")).size(14.5).strong().color(pal.text);
+        if ui.add(egui::Button::new(title).frame(false)).clicked() {
+            self.advanced = !self.advanced;
+        }
+        if !self.advanced {
+            return;
+        }
+        egui::Grid::new("settings-advanced").num_columns(2).spacing([14.0, 8.0]).show(ui, |ui| {
+            let f = &mut self.form;
+            ui.label(RichText::new("동시 스트림").color(pal.muted));
+            ui.add(egui::Slider::new(&mut f.streams, 1..=8));
+            ui.end_row();
+            ui.label(RichText::new("zstd 압축 수준").color(pal.muted));
+            ui.add(egui::Slider::new(&mut f.zstd, 1..=19));
+            ui.end_row();
+            ui.label(RichText::new("블록 크기").color(pal.muted));
+            ui.add(egui::Slider::new(&mut f.slab_mib, 1..=16).suffix(" MiB"));
+            ui.end_row();
+        });
+        paint::help(ui, pal, "보통은 기본값이 가장 빠릅니다. 압축 수준을 높이면 CPU를 더 씁니다.");
+    }
+
+    fn info_section(&mut self, ui: &mut Ui, pal: &Palette, info: &Info, act: &mut Option<Act>) {
+        paint::section(ui, pal, "정보");
+        let row = |ui: &mut Ui, key: &str, value: &str| {
+            ui.label(RichText::new(key).size(12.5).color(pal.muted));
+            ui.add(egui::Label::new(RichText::new(value).size(13.0).color(pal.text)).wrap());
+        };
+        row(ui, "버전", env!("CARGO_PKG_VERSION"));
+        row(ui, "설정 파일", &info.config.display().to_string());
+        row(ui, "로그 파일", &info.log.display().to_string());
+        if info.mode == Mode::Installed {
+            ui.add_space(6.0);
+            if ui.button("제거…").clicked() {
+                self.confirm = Some(Confirm::Remove);
+            }
+            if self.confirm == Some(Confirm::Remove) {
+                let text = "Tailpipe를 이 PC에서 제거합니다. 창이 닫히고 제거 프로그램이 시작됩니다.";
+                paint::notice(ui, pal, icon::WARNING, pal.danger, text);
+                ui.horizontal(|ui| {
+                    let b =
+                        egui::Button::new(RichText::new("제거").color(egui::Color32::WHITE).strong()).fill(pal.danger);
+                    if ui.add(b).clicked() {
+                        *act = Some(Act::Remove);
+                        self.confirm = None;
+                    }
+                    if ui.button("취소").clicked() {
+                        self.confirm = None;
+                    }
+                });
+            }
+        }
+    }
+
+    fn footer(&mut self, ui: &mut Ui, pal: &Palette, info: &Info, act: &mut Option<Act>) {
+        let dirty = self.form != self.applied;
+        let busy = self.busy();
+        let check = self.form.check();
+        ui.allocate_ui_with_layout(vec2(ui.available_width(), 34.0), Layout::right_to_left(Align::Center), |ui| {
+            let apply = paint::primary("적용", pal).min_size(vec2(76.0, 30.0));
+            if ui.add_enabled(dirty && check.is_ok() && !busy, apply).clicked() {
+                *act = Some(Act::Apply);
+            }
+            let revert = egui::Button::new("되돌리기").min_size(vec2(76.0, 30.0));
+            if ui.add_enabled(dirty && !busy, revert).clicked() {
+                self.form = self.applied.clone();
+                (self.paste, self.confirm, self.msg) = (None, None, None);
+            }
+        });
+        let line = |ui: &mut Ui, text: &str, color| {
+            ui.add(egui::Label::new(RichText::new(text).size(12.5).color(color)).wrap());
+        };
+        match &self.msg {
+            _ if busy => {
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new().size(13.0).color(pal.muted));
+                    line(ui, "적용하는 중… (관리자 권한 확인 창이 뜹니다)", pal.muted);
+                });
+            }
+            Some((false, m)) => line(ui, m, pal.danger),
+            _ if dirty => match check {
+                Err(e) => line(ui, e, pal.danger),
+                Ok(()) if info.mode == Mode::Installed => {
+                    line(ui, "바뀐 설정은 [적용]을 누르면 관리자 권한으로 저장됩니다.", pal.muted)
+                }
+                Ok(()) => line(ui, "바뀐 설정은 [적용]을 누르면 저장됩니다.", pal.muted),
+            },
+            Some((true, m)) => line(ui, m, pal.ok),
+            None => {}
+        }
+    }
+}
+
+impl App {
+    /// Open or close the settings panel. Opening reads the settings in effect, unless an
+    /// apply is still running.
+    pub(super) fn toggle_settings(&mut self) {
+        self.settings_open = !self.settings_open;
+        if self.settings_open && !self.settings.as_ref().is_some_and(SettingsPanel::busy) {
+            self.settings = Some(SettingsPanel::new(&self.cfg_now(), self.mode, (self.service)()));
+        }
+    }
+
+    /// Open the settings panel, with 전송 고급 unfolded or not (snapshots).
+    pub fn open_settings(&mut self, advanced: bool) {
+        if !self.settings_open {
+            self.toggle_settings();
+        }
+        if let Some(s) = &mut self.settings {
+            s.advanced = advanced;
+        }
+    }
+
+    /// Finish an apply whose result came in.
+    pub(super) fn poll_settings(&mut self) {
+        let Some(s) = self.settings.as_mut() else { return };
+        let Some((rx, _)) = &s.applying else { return };
+        let res = match rx.try_recv() {
+            Err(TryRecvError::Empty) => return,
+            Ok(r) => r,
+            Err(TryRecvError::Disconnected) => Err("적용 작업이 중간에 멈췄습니다.".into()),
+        };
+        let Some((_, new)) = s.applying.take() else { return };
+        match res {
+            Ok(notes) => self.settings_applied(new, &notes),
+            Err(e) => s.msg = Some((false, format!("적용하지 못했습니다. {e}"))),
+        }
+    }
+
+    fn settings_applied(&mut self, new: Config, notes: &[String]) {
+        let old = self.cfg_now();
+        let port_changed = old.port != new.port;
+        let reconnect = old.psk.trim() != new.psk.trim() || port_changed;
+        *self.cfg.write().unwrap_or_else(|e| e.into_inner()) = new;
+        let probe = self.service;
+        if let Some(s) = &mut self.settings {
+            s.applied = s.form.clone();
+            let text = std::iter::once("적용했습니다.").chain(notes.iter().map(String::as_str)).collect::<Vec<_>>();
+            s.msg = Some((true, text.join("\n")));
+            (s.svc, s.svc_at) = (probe(), Instant::now());
+        }
+        if reconnect {
+            self.remote = None;
+            self.sync_peer();
+        }
+        if port_changed {
+            self.refresh_devices();
+        }
+    }
+
+    fn apply_settings(&mut self) {
+        let base = self.cfg_now();
+        let (mode, path, wake) = (self.mode, self.config_path.clone(), self.wake.clone());
+        let Some(s) = self.settings.as_mut() else { return };
+        let new = s.form.apply_to(&base);
+        let text = match toml::to_string_pretty(&new) {
+            Ok(t) => t,
+            Err(e) => {
+                s.msg = Some((false, format!("설정을 만들지 못했습니다: {e}")));
+                return;
+            }
+        };
+        s.msg = None;
+        if mode == Mode::Portable {
+            match crate::config::write_atomic(&path, text.as_bytes()) {
+                Ok(()) => self.settings_applied(new, &[]),
+                Err(e) => s.msg = Some((false, format!("{}에 쓰지 못했습니다: {e:#}", path.display()))),
+            }
+            return;
+        }
+        let share = if s.form.share.on { "1" } else { "0" };
+        let (tx, rx) = bounded(1);
+        let spawned = std::thread::Builder::new().name("apply-settings".into()).spawn(move || {
+            let res = (|| {
+                let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+                let file = write_temp("settings", "toml", text.as_bytes())?;
+                let args: Vec<OsString> = vec![
+                    "admin".into(),
+                    "apply-config".into(),
+                    "--file".into(),
+                    file.clone().into(),
+                    "--share".into(),
+                    share.into(),
+                ];
+                run_admin(&exe, args, &file)
+            })();
+            let _ = tx.send(res);
+            wake();
+        });
+        match spawned {
+            Ok(_) => s.applying = Some((rx, new)),
+            Err(e) => s.msg = Some((false, format!("적용을 시작하지 못했습니다: {e}"))),
+        }
+    }
+
+    pub(super) fn settings_panel(&mut self, ui: &mut Ui, pal: &Palette) {
+        let cfg = self.cfg_now();
+        let info = Info {
+            mode: self.mode,
+            config: self.config_path.clone(),
+            log: crate::config::log_path(&cfg, &self.config_path),
+        };
+        let probe = self.service;
+        let Some(s) = self.settings.as_mut() else { return };
+        if info.mode == Mode::Installed && s.svc_at.elapsed() > Duration::from_secs(3) {
+            (s.svc, s.svc_at) = (probe(), Instant::now());
+        }
+        ui.ctx().request_repaint_after(Duration::from_secs(3));
+        let frame = egui::Frame::new().fill(pal.surface).inner_margin(Margin::symmetric(18, 14));
+        let act = egui::Panel::right("settings")
+            .exact_size(360.0)
+            .resizable(false)
+            .frame(frame)
+            .show(ui, |ui| s.show(ui, pal, &info))
+            .inner;
+        match act {
+            Some(Act::Close) => self.settings_open = false,
+            Some(Act::Apply) => self.apply_settings(),
+            Some(Act::OpenLog) => {
+                let msg = if !info.log.is_file() {
+                    Some("아직 로그 파일이 없습니다.".to_string())
+                } else {
+                    std::process::Command::new("explorer").arg(&info.log).spawn().err().map(|e| format!("{e}"))
+                };
+                if let (Some(m), Some(s)) = (msg, self.settings.as_mut()) {
+                    s.msg = Some((false, m));
+                }
+            }
+            Some(Act::Remove) => self.uninstall(ui.ctx()),
+            None => {}
+        }
+    }
+
+    /// Start the installed uninstaller and close the window, which runs from the folder it removes.
+    fn uninstall(&mut self, ctx: &egui::Context) {
+        let res = if self.queue.busy() {
+            Err("전송이 끝난 뒤에 제거하세요.".to_string())
+        } else {
+            match crate::install::installed() {
+                None => Err("설치 기록을 찾지 못했습니다.".to_string()),
+                Some(i) => std::process::Command::new(&i.exe)
+                    .args(["admin", "uninstall"])
+                    .spawn()
+                    .map(|_| ())
+                    .map_err(|e| format!("제거 프로그램을 시작하지 못했습니다: {e}")),
+            }
+        };
+        match res {
+            Ok(()) => ctx.send_viewport_cmd(ViewportCommand::Close),
+            Err(m) => {
+                if let Some(s) = self.settings.as_mut() {
+                    s.msg = Some((false, m));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Config, program_data_path};
+
+    #[test]
+    fn mode_follows_the_config_location() {
+        assert_eq!(Mode::of(&program_data_path()), Mode::Installed);
+        assert_eq!(Mode::of(std::path::Path::new(r"C:\Users\me\Downloads\tailpipe.toml")), Mode::Portable);
+    }
+
+    #[test]
+    fn settings_form_changes_only_its_own_fields() {
+        let mut base = Config { psk: "a".repeat(64), port: 47801, ..Default::default() };
+        base.server.root = r"D:\NAS".into();
+        base.server.max_sessions = 3;
+        base.log.file = r"D:\logs\t.log".into();
+        let mut f = SettingsForm::from_config(&base, true);
+        assert!(f.share.on && f.share.root == r"D:\NAS" && f.streams == 4 && f.zstd == 1 && f.slab_mib == 4);
+        assert!(!SettingsForm::from_config(&base, false).share.on);
+
+        f.psk = format!(" {} ", "b".repeat(64));
+        f.share.root = r"E:\공유".into();
+        f.share.allow_pull = false;
+        (f.streams, f.zstd, f.slab_mib) = (8, 3, 16);
+        let c = f.apply_to(&base);
+        assert_eq!(c.psk, "b".repeat(64));
+        assert_eq!((c.server.root.as_str(), c.server.allow_push, c.server.allow_pull), (r"E:\공유", true, false));
+        assert_eq!((c.transfer.data_streams, c.transfer.zstd_level, c.transfer.slab_size_mib), (8, 3, 16));
+        assert_eq!((c.port, c.server.max_sessions, c.log.file.as_str()), (47801, 3, r"D:\logs\t.log"));
+        c.validate().unwrap();
+    }
+
+    #[test]
+    fn keys_of_any_length_show_in_lines_of_32() {
+        assert_eq!(key_lines(&"a".repeat(64)), format!("{}\n{}", "a".repeat(32), "a".repeat(32)));
+        assert_eq!(key_lines(&"b".repeat(32)), "b".repeat(32));
+        assert_eq!(key_lines(&format!(" {} ", "c".repeat(70))).lines().map(str::len).collect::<Vec<_>>(), [32, 32, 6]);
+    }
+
+    #[test]
+    fn temp_files_are_new_and_unguessable() {
+        assert_ne!(temp_file("x", "json"), temp_file("x", "json"));
+        let f = write_temp("test", "json", b"{}").unwrap();
+        assert_eq!(std::fs::read(&f).unwrap(), b"{}");
+        let _ = std::fs::remove_file(&f);
+    }
+
+    #[test]
+    fn settings_form_takes_every_key_the_config_takes() {
+        let base = Config { psk: "a".repeat(32), ..Default::default() };
+        let mut f = SettingsForm::from_config(&base, false);
+        assert_eq!(f.check(), Ok(()));
+        f.psk = "ab".repeat(64);
+        assert_eq!(f.check(), Ok(()));
+        f.apply_to(&base).validate().unwrap();
+    }
+
+    #[test]
+    fn settings_form_needs_a_key_and_a_folder_to_share() {
+        let base = Config { psk: "a".repeat(64), ..Default::default() };
+        let mut f = SettingsForm::from_config(&base, false);
+        assert_eq!(f.check(), Ok(()));
+        f.share.on = true;
+        assert_eq!(f.check(), Err(NO_FOLDER));
+        f.share.root = r"D:\공유".into();
+        f.psk = "abc".into();
+        assert_eq!(f.check(), Err(BAD_KEY));
+    }
+}
