@@ -15,6 +15,7 @@ pub mod side_by_side;
 pub mod source;
 pub mod theme;
 pub mod tree;
+pub mod updater;
 
 use std::path::{Path, PathBuf};
 
@@ -94,6 +95,12 @@ pub fn window_icon() -> Result<egui::IconData, String> {
     eframe::icon_data::from_png_bytes(include_bytes!("../../assets/tailpipe-256.png")).map_err(|e| e.to_string())
 }
 
+/// Whether this window is the installed copy (installed config, installed exe), the only one
+/// that looks for updates.
+fn installed_copy(config: &Path, exe: &Path, installed_config: &Path, installed_exe: &Path) -> bool {
+    setup::same_path(config, installed_config) && setup::same_path(exe, installed_exe)
+}
+
 enum Screen {
     Setup(Box<SetupScreen>),
     Main(Box<App>),
@@ -116,7 +123,16 @@ impl Root {
                 Screen::Setup(Box::new(SetupScreen::new(Prefill::default(), Some((installed, plan)), exe)))
             }
 
-            Startup::Portable(p) | Startup::Installed(p) => Screen::Main(Box::new(App::new(cc, p))),
+            Startup::Installed(p) => {
+                let layout = crate::install::Layout::system();
+                let check = installed_copy(&p, &exe, &crate::config::program_data_path(), &layout.exe());
+                let app = App::new(cc, p);
+                if check {
+                    app.start_update_checks(&cc.egui_ctx);
+                }
+                Screen::Main(Box::new(app))
+            }
+            Startup::Portable(p) => Screen::Main(Box::new(App::new(cc, p))),
             Startup::LaunchInstalled(p) => {
                 if let Err(e) = std::process::Command::new(&p).spawn() {
                     log::warn!("start {}: {e}", p.display());
@@ -175,6 +191,19 @@ mod tests {
         assert_eq!(log_path(&installed, Some(lad)), Some(want));
         assert_eq!(log_path(&installed, None), None);
         assert_eq!(log_path(&Startup::LaunchInstalled(PathBuf::from("x.exe")), Some(lad)), None);
+    }
+
+    #[test]
+    fn only_the_installed_copy_checks_for_updates() {
+        let cfg = Path::new(r"C:\ProgramData\Tailpipe\tailpipe.toml");
+        let exe = Path::new(r"C:\Program Files\Tailpipe\tailpipe.exe");
+        assert!(installed_copy(cfg, exe, cfg, exe));
+        let upper = Path::new(r"C:\PROGRAM FILES\TAILPIPE\TAILPIPE.EXE");
+        assert!(installed_copy(cfg, upper, cfg, exe), "case does not matter");
+        let downloaded = Path::new(r"C:\Users\me\Downloads\tailpipe.exe");
+        assert!(!installed_copy(cfg, downloaded, cfg, exe), "another copy with the installed config");
+        let other_cfg = Path::new(r"E:\Tools\tailpipe.toml");
+        assert!(!installed_copy(other_cfg, exe, cfg, exe), "--config");
     }
 
     #[test]

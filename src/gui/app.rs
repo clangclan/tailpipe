@@ -24,6 +24,7 @@ use super::settings::{Mode, SettingsPanel, SvcState, probe_service};
 use super::source::{LocalSource, RemoteSource, RootKind, Source, local_roots};
 use super::theme::{self, Palette};
 use super::tree::{LoadReq, Mods, NodeIcon, NodePath, PathStyle, RootSpec, TreeModel};
+use super::updater::{Outcome, Updater};
 use crate::config::Config;
 
 pub(super) const LOCAL_TREE: u32 = 1;
@@ -210,6 +211,8 @@ pub struct App {
     /// Ends the drive watcher when the window goes.
     alive: Arc<()>,
     file_dialog: Option<FileDialog>,
+    /// The top bar's update button (idle unless offered).
+    updater: Updater,
 }
 
 impl App {
@@ -309,6 +312,7 @@ impl App {
             roots_rx,
             alive: Arc::new(()),
             file_dialog: None,
+            updater: Updater::new(),
         };
         if p.fetch_devices {
             app.refresh_devices();
@@ -804,6 +808,41 @@ impl App {
         self.preview = Some(Arc::new(jobs));
     }
 
+    /// Offer the update `m` on the top bar (what a background check does when it finds one).
+    pub fn offer_update(&mut self, m: crate::update::Manifest) {
+        self.updater.offer(m);
+    }
+
+    /// This window is the installed copy: clear old downloads and look for updates.
+    pub fn start_update_checks(&self, ctx: &egui::Context) {
+        if let Some(root) = crate::update::staging_root() {
+            crate::update::clean_staging(&root, None);
+        }
+        self.updater.start_checks(ctx);
+    }
+
+    /// Take in the updater's news: a failure goes to the banner; an installed update starts the
+    /// new copy and closes this window without asking.
+    fn poll_updater(&mut self, ctx: &egui::Context) {
+        match self.updater.poll(ctx, self.queue.busy()) {
+            Some(Outcome::Failed(msg)) => self.tell(msg),
+            Some(Outcome::Installed) => {
+                let exe = crate::install::Layout::system().exe();
+                match std::process::Command::new(&exe).spawn() {
+                    Ok(_) => {
+                        self.allow_close = true;
+                        ctx.send_viewport_cmd(ViewportCommand::Close);
+                    }
+                    Err(e) => {
+                        log::warn!("start {}: {e}", exe.display());
+                        self.tell(format!("업데이트를 설치했지만 {}을(를) 열지 못했습니다: {e}", exe.display()));
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+
     /// Show the same-name dialog for `ask`.
     pub fn ask(&mut self, ask: ConflictAsk) {
         self.dialog = Some(ConflictDialog::new(ask));
@@ -825,7 +864,8 @@ impl App {
     fn top_bar(&mut self, ui: &mut Ui, pal: &Palette) {
         let frame = egui::Frame::new().fill(pal.surface).inner_margin(Margin::symmetric(14, 8));
         let (settings_open, view) = (self.settings_open, self.view);
-        let (_, (gear, new_view)) = egui::Panel::top("top-bar")
+        let update = self.updater.button(self.preview.is_none() && self.queue.busy());
+        let (_, (gear, new_view, update_clicked)) = egui::Panel::top("top-bar")
             .frame(frame)
             .show(ui, |ui| {
                 egui::Sides::new().height(32.0).show(
@@ -842,7 +882,9 @@ impl App {
                             .min_size(vec2(34.0, 30.0));
                         let gear = ui.add(gear).on_hover_text("설정").clicked();
                         ui.add_space(8.0);
-                        (gear, view_switch(ui, pal, view))
+                        let new_view = view_switch(ui, pal, view);
+                        let update_clicked = update.is_some_and(|b| update_button(ui, pal, b));
+                        (gear, new_view, update_clicked)
                     },
                 )
             })
@@ -852,6 +894,10 @@ impl App {
         }
         if let Some(v) = new_view {
             self.view = v;
+        }
+        if update_clicked && self.preview.is_none() {
+            let ctx = ui.ctx().clone();
+            self.updater.start(&ctx, self.queue.busy());
         }
     }
 
@@ -1113,6 +1159,19 @@ impl App {
     }
 }
 
+/// The update button (see [`Updater::button`]); true when clicked.
+fn update_button(ui: &mut Ui, pal: &Palette, b: super::updater::ButtonView) -> bool {
+    ui.add_space(8.0);
+    let text = format!("{}  {}", icon::ARROW_CIRCLE_UP, b.label);
+    let button =
+        if b.accent { paint::primary(text, pal) } else { egui::Button::new(RichText::new(text).color(pal.muted)) };
+    let mut r = ui.add_enabled(b.enabled, button.min_size(vec2(0.0, 30.0)));
+    if let Some(h) = b.hover {
+        r = if b.enabled { r.on_hover_text(h) } else { r.on_disabled_hover_text(h) };
+    }
+    r.clicked()
+}
+
 /// The segmented `나란히 | 탐색기` switch (drawn right to left).
 fn view_switch(ui: &mut Ui, pal: &Palette, current: View) -> Option<View> {
     let mut out = None;
@@ -1152,6 +1211,7 @@ impl eframe::App for App {
         self.pump();
         // Settings first: an applied key or port takes effect before the peer is (re)opened.
         self.poll_settings();
+        self.poll_updater(&ctx);
         self.sync_peer();
         self.handle_close(&ctx);
         let pal = theme::current(&ctx);
@@ -1191,6 +1251,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self) {
+        self.updater.cancel();
         if !self.queue.shutdown(Duration::from_secs(5)) {
             log::warn!("some transfers were still stopping when the window closed");
         }
