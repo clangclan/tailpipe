@@ -199,7 +199,13 @@ fn snap_explorer() {
 }
 
 fn spec(dir: Direction, local: &str, remote: &str) -> JobSpec {
-    JobSpec { dir, host: "100.64.0.2".into(), host_label: "HOME-NAS".into(), local: local.into(), remote: remote.into() }
+    JobSpec {
+        dir,
+        host: "100.64.0.2".into(),
+        host_label: "HOME-NAS".into(),
+        local: local.into(),
+        remote: remote.into(),
+    }
 }
 
 fn job(id: u64, spec: JobSpec, state: JobState) -> JobView {
@@ -296,6 +302,22 @@ fn snap_conflict_dialog() {
         });
     });
     h.snapshot("conflict_dialog");
+}
+
+/// A newer release was found: the update button sits left of the view switch.
+#[test]
+fn snap_update_button() {
+    use tailpipe::update::{FileEntry, Manifest};
+    let file = |name: &str, size| FileEntry { name: name.into(), size, sha256: "5e".repeat(32) };
+    let m = Manifest {
+        version: "0.3.0".into(),
+        files: vec![file("tailpipe.exe", 14_680_064), file("tailpipe-cli.exe", 9_437_184)],
+    };
+    let mut h = harness(egui::Theme::Light, |a| {
+        side_by_side(a);
+        a.offer_update(m);
+    });
+    h.snapshot("update_button");
 }
 
 #[test]
