@@ -545,9 +545,29 @@ pub fn secure_dir(
 mod tests {
     use super::*;
     use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Security::{TOKEN_OWNER, TokenOwner};
 
-    /// The current user's SID, so tests (not elevated) can own what they create.
+    /// The SID that owns what this process creates: the user, or Administrators when the tests
+    /// run elevated (as on CI runners). Tests trust (or distrust) exactly that owner.
     fn my_sid() -> String {
+        let mut h: HANDLE = std::ptr::null_mut();
+        // SAFETY: GetCurrentProcess is a pseudo handle; `h` receives a token handle closed below.
+        assert_ne!(unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut h) }, 0);
+        let mut buf = vec![0u64; 32];
+        let mut len = 0u32;
+        // SAFETY: `buf` is 8-byte aligned and its byte length is passed.
+        let ok = unsafe { GetTokenInformation(h, TokenOwner, buf.as_mut_ptr() as _, (buf.len() * 8) as u32, &mut len) };
+        let err = std::io::Error::last_os_error();
+        // SAFETY: `h` came from OpenProcessToken.
+        unsafe { CloseHandle(h) };
+        assert_ne!(ok, 0, "read the token owner: {err}");
+        // SAFETY: on success `buf` starts with a TOKEN_OWNER whose SID points into `buf`.
+        let owner = unsafe { &*(buf.as_ptr() as *const TOKEN_OWNER) };
+        sid_string(owner.Owner).unwrap()
+    }
+
+    /// The current user's SID, from `whoami`.
+    fn whoami_sid() -> String {
         let sys = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| r"C:\Windows".into());
         let whoami = sys.join(r"System32\whoami.exe");
         let out = std::process::Command::new(whoami).args(["/user", "/fo", "csv", "/nh"]).output().unwrap();
@@ -571,13 +591,12 @@ mod tests {
         secure_dir(dir, &test_sddl(), &test_file_sddl(), trust, &ENTRIES, keep)
     }
 
-    fn sids(v: &[&str]) -> Vec<String> {
-        v.iter().map(|s| s.to_string()).collect()
-    }
-
-    /// The real owner set: the test user's folders are "someone else's".
+    /// The real owner set without this process's owner: what the tests create is "someone
+    /// else's" (also when elevated, where that owner is Administrators).
     fn untrusting() -> Trust {
-        Trust { dir_owners: sids(&SYSTEM_OWNERS), entry_owners: sids(&SYSTEM_OWNERS) }
+        let me = my_sid();
+        let others: Vec<String> = SYSTEM_OWNERS.iter().filter(|s| **s != me).map(|s| s.to_string()).collect();
+        Trust { dir_owners: others.clone(), entry_owners: others }
     }
 
     /// The test user stands in for Administrators.
@@ -625,7 +644,7 @@ mod tests {
                 if std::fs::remove_dir_all(&p).is_err() {
                     // Give the test owner delete-child rights on this fixture without following links.
                     let file = open_secured(&p, WRITE_DAC, FILE_SHARE_READ | FILE_SHARE_WRITE).unwrap();
-                    let sid = process_user_sid().unwrap();
+                    let sid = my_sid();
                     assert_eq!(owner_of(&file).unwrap(), sid);
                     let sd = Descriptor::parse(&format!("D:P(A;;FA;;;{sid})")).unwrap();
                     // SAFETY: the no-follow handle has WRITE_DAC and the descriptor outlives this call.
@@ -714,7 +733,7 @@ mod tests {
 
     #[test]
     fn the_process_user_is_known() {
-        assert_eq!(process_user_sid().unwrap(), my_sid());
+        assert_eq!(process_user_sid().unwrap(), whoami_sid());
     }
 
     #[test]
@@ -804,7 +823,7 @@ mod tests {
         std::fs::write(target.join("keep.txt"), b"mine").unwrap();
         mklink_j(&dir.join("tailpipe.log.old"), &target);
         // The folder's owner is trusted, but files of the test user are not.
-        let trust = Trust { dir_owners: vec![my_sid()], entry_owners: sids(&SYSTEM_OWNERS) };
+        let trust = Trust { dir_owners: vec![my_sid()], entry_owners: untrusting().entry_owners };
         let Secured::Repaired { mut removed } = sec(&dir, &trust, &[]).unwrap() else { panic!("not repaired") };
         removed.sort();
         assert_eq!(removed, [dir.join("tailpipe.log"), dir.join("tailpipe.log.old"), dir.join("tailpipe.toml")]);
