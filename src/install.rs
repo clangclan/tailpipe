@@ -506,20 +506,7 @@ pub fn installed() -> Option<Installed> {
     exe.is_file().then_some(Installed { exe, version })
 }
 
-fn version_parts(v: &str) -> Vec<u64> {
-    let v = v.trim().trim_start_matches('v');
-    let core = v.split(['-', '+']).next().unwrap_or("");
-    core.split('.').map(|p| p.trim().parse().unwrap_or(0)).collect()
-}
-
-/// True if dotted version `a` is newer than `b` ("0.10.0" > "0.9.9").
-pub fn version_newer(a: &str, b: &str) -> bool {
-    let (mut a, mut b) = (version_parts(a), version_parts(b));
-    let n = a.len().max(b.len());
-    a.resize(n, 0);
-    b.resize(n, 0);
-    a > b
-}
+pub use crate::update::version_newer;
 
 /// `<input>.result.json`: where `admin` commands leave their [`AdminResult`].
 pub fn result_path(input: &Path) -> PathBuf {
