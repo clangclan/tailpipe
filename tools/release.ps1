@@ -23,9 +23,12 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
-# Run a native command; stop when it fails.
+# Run a native command; stop when it fails. Only the exit code counts: cargo and git write
+# progress to stderr, which Windows PowerShell turns into errors when output is redirected.
 function Invoke-Native([string]$What, [scriptblock]$Run) {
-    & $Run
+    $old = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try { & $Run } finally { $ErrorActionPreference = $old }
     if ($LASTEXITCODE -ne 0) { throw "$What failed (exit code $LASTEXITCODE)" }
 }
 
@@ -57,8 +60,12 @@ if (-not $DryRun) {
     Invoke-Native 'git fetch' { git fetch --quiet origin main }
     if ((git rev-parse HEAD) -ne (git rev-parse origin/main)) { throw 'main differs from origin/main: push first' }
     if (git tag --list $tag) { throw "tag $tag already exists" }
-    if (git ls-remote --tags origin "refs/tags/$tag") { throw "tag $tag already exists on GitHub" }
+    $remoteTag = git ls-remote --tags origin "refs/tags/$tag"
+    if ($LASTEXITCODE -ne 0) { throw 'cannot reach origin (git ls-remote failed)' }
+    if ($remoteTag) { throw "tag $tag already exists on GitHub" }
+    if (-not (Get-Command gh -ErrorAction SilentlyContinue)) { throw 'the GitHub CLI (gh) is not installed' }
     if (-not (Test-Native { gh auth status })) { throw 'gh is not logged in (gh auth login)' }
+    $commit = (git rev-parse HEAD).Trim()
 }
 
 Invoke-Native 'cargo build' { cargo build --release --locked }
@@ -73,18 +80,19 @@ $assets = @('tailpipe.exe', 'tailpipe-cli.exe', 'tailpipe-update.json', 'tailpip
     ForEach-Object { Join-Path $out $_ }
 foreach ($a in $assets) { if (-not (Test-Path $a)) { throw "missing $a" } }
 
-# The exe pair in the project root is what gets copied to the other PCs by hand.
-Copy-Item $exes -Destination $root -Force
-
 if ($DryRun) {
     Write-Host "Dry run: release files are in $out" -ForegroundColor Yellow
     return
 }
 
-Invoke-Native 'git tag' { git tag -a $tag -m "Tailpipe $version" }
-Invoke-Native 'git push' { git push origin $tag }
+# gh creates the tag on GitHub together with the release, at the commit checked above, so a
+# failed upload leaves no tag behind (at most a draft release to delete).
 $notes = if ($NotesFile) { @('--notes-file', $NotesFile) } else { @('--generate-notes') }
 Invoke-Native 'gh release create' {
-    gh release create $tag @assets --verify-tag --title "Tailpipe $version" @notes
+    gh release create $tag @assets --target $commit --title "Tailpipe $version" @notes
 }
+Invoke-Native 'git fetch --tags' { git fetch --quiet --tags origin }
+
+# The exe pair in the project root is what gets copied to the other PCs by hand.
+Copy-Item $exes -Destination $root -Force
 Write-Host "Published https://github.com/clangclan/tailpipe/releases/tag/$tag" -ForegroundColor Green

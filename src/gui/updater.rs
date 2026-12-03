@@ -25,8 +25,14 @@ pub const WAIT_FOR_TRANSFERS: &str = "전송이 끝나면 업데이트할 수 �
 pub enum State {
     Idle,
     Available(Manifest),
-    Downloading { version: String, done: u64, total: u64 },
+    Downloading {
+        version: String,
+        done: u64,
+        total: u64,
+    },
     Installing(String),
+    /// This version is installed; the window restarts into it once no transfer runs.
+    Restart(String),
 }
 
 /// What the background threads report.
@@ -145,6 +151,9 @@ impl Updater {
                 Some(plain(format!("업데이트 받는 중 {}%", percent(*done, *total))))
             }
             State::Installing(_) => Some(plain("업데이트 설치 중…".into())),
+            State::Restart(v) => {
+                Some(ButtonView { hover: Some(waiting_to_restart(v)), ..plain("다시 시작 대기 중".into()) })
+            }
         }
     }
 
@@ -180,7 +189,15 @@ impl Updater {
                 let _ = std::fs::remove_dir_all(dir);
                 None
             }
-            Event::Finished(Ok(())) => Some(Outcome::Installed),
+            Event::Finished(Ok(())) => {
+                let version = match &self.state {
+                    State::Installing(v) => v.clone(),
+                    _ => self.pending.as_ref().map(|m| m.version.clone()).unwrap_or_default(),
+                };
+                self.pending = None;
+                self.state = State::Restart(version);
+                Some(Outcome::Installed)
+            }
             Event::Finished(Err(msg)) => Some(self.fail(&msg)),
         }
     }
@@ -248,10 +265,43 @@ impl Updater {
         }
     }
 
+    /// The update is installed and no transfer runs (`busy`): start the new copy and close.
+    pub fn ready_to_restart(&self, busy: bool) -> bool {
+        matches!(self.state, State::Restart(_)) && !busy
+    }
+
+    /// What to tell the user right after the install: only that the restart waits for `busy`
+    /// transfers.
+    pub fn notice_after_install(&self, busy: bool) -> Option<String> {
+        match &self.state {
+            State::Restart(v) if busy => Some(waiting_to_restart(v)),
+            _ => None,
+        }
+    }
+
+    /// The new copy was started; this window is closing.
+    pub fn restarted(&mut self) {
+        self.state = State::Idle;
+    }
+
+    /// The new copy could not be started (`err`): the notice to show. The button goes away.
+    pub fn restart_failed(&mut self, err: &str) -> String {
+        let version = match &self.state {
+            State::Restart(v) => v.clone(),
+            _ => String::new(),
+        };
+        self.state = State::Idle;
+        format!("업데이트 {version}을(를) 설치했지만 새 Tailpipe를 열지 못했습니다. 직접 다시 열어 주세요. ({err})")
+    }
+
     /// Stop a download in progress (the window is closing).
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::Relaxed);
     }
+}
+
+fn waiting_to_restart(version: &str) -> String {
+    format!("업데이트 {version}을(를) 설치했습니다. 전송이 끝나면 새 버전으로 다시 시작합니다.")
 }
 
 /// Whole percent, rounded down: 100 only when everything is here.
@@ -359,10 +409,52 @@ mod tests {
         assert_eq!(out, Some(Outcome::Failed(format!("업데이트하지 못했습니다. {declined}"))));
         assert_eq!(u.state(), &State::Available(manifest("0.3.0")));
         assert!(u.button(false).unwrap().enabled, "the user can click again");
-        // A success says so and leaves the button showing installing.
+        // A success says so; the restart is the window's to do.
         u.begin(false).unwrap();
         u.state = State::Installing("0.3.0".into());
         assert_eq!(u.apply(Event::Finished(Ok(()))), Some(Outcome::Installed));
+    }
+
+    #[test]
+    fn installed_update_waits_for_transfers_before_restarting() {
+        let mut u = Updater::new();
+        u.offer(manifest("0.3.0"));
+        u.begin(false).unwrap();
+        u.state = State::Installing("0.3.0".into());
+        assert_eq!(u.apply(Event::Finished(Ok(()))), Some(Outcome::Installed));
+        assert_eq!(u.state(), &State::Restart("0.3.0".into()));
+        // A transfer that started during the install keeps the window open.
+        assert!(!u.ready_to_restart(true));
+        let b = u.button(true).expect("a button");
+        assert_eq!(b.label, "다시 시작 대기 중");
+        assert!(!b.enabled && !b.accent);
+        assert_eq!(
+            b.hover.as_deref(),
+            Some("업데이트 0.3.0을(를) 설치했습니다. 전송이 끝나면 새 버전으로 다시 시작합니다.")
+        );
+        assert_eq!(u.notice_after_install(true).as_deref(), b.hover.as_deref());
+        assert_eq!(u.notice_after_install(false), None, "nothing to say when it restarts right away");
+        // An offer found meanwhile does not undo the install.
+        u.offer(manifest("0.3.1"));
+        assert_eq!(u.state(), &State::Restart("0.3.0".into()));
+        assert!(u.ready_to_restart(false));
+        // Once the new copy is started, this window does not start it again.
+        u.restarted();
+        assert!(!u.ready_to_restart(false));
+    }
+
+    #[test]
+    fn failed_restart_leaves_no_stuck_button() {
+        let mut u = Updater::new();
+        u.state = State::Restart("0.3.0".into());
+        let msg = u.restart_failed("os error 2");
+        assert_eq!(
+            msg,
+            "업데이트 0.3.0을(를) 설치했지만 새 Tailpipe를 열지 못했습니다. 직접 다시 열어 주세요. (os error 2)"
+        );
+        assert_eq!(u.state(), &State::Idle);
+        assert_eq!(u.button(false), None);
+        assert!(!u.ready_to_restart(false));
     }
 
     #[test]

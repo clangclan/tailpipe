@@ -70,9 +70,8 @@
 2. `main` 브랜치이고, 작업 트리가 깨끗하고, `v<버전>` 태그가 아직 없는지 확인한다.
 3. `cargo build --release`로 빌드한다.
 4. `cargo run --release --example release-sign`으로 json과 sig를 만든다. 개인 키가 앱에 들어간 공개 키와 짝이 맞는지도 확인한다.
-5. 태그 `v<버전>`을 만들어 푸시한다.
-6. `gh release create`로 파일 4개를 올린다.
-7. 루트의 exe 두 개를 새로 바꾼다.
+5. `gh release create --target <커밋>`으로 태그 `v<버전>`과 릴리스를 함께 만들고 파일 4개를 올린다. 실패해도 태그만 남지 않는다.
+6. 게시에 성공하면 루트의 exe 두 개를 새로 바꾼다.
 
 CI는 지금처럼 테스트만 한다.
 

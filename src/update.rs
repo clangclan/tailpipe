@@ -21,7 +21,10 @@ pub const SIGNATURE: &str = "tailpipe-update.json.sig";
 /// The signed bytes are `SIGN_CONTEXT` followed by the manifest file's bytes.
 pub const SIGN_CONTEXT: &[u8] = b"Tailpipe update v1\0";
 /// Public half of the release signing key. The private half never enters the repo.
-pub const RELEASE_KEY: [u8; 32] = [0; 32];
+pub const RELEASE_KEY: [u8; 32] = [
+    0xa8, 0xdc, 0xe7, 0x6b, 0xfc, 0xa9, 0x37, 0x42, 0x3f, 0x45, 0xa0, 0xf4, 0xf7, 0xdf, 0x0b, 0xfe, 0x77, 0xb7, 0x07,
+    0xfd, 0x88, 0xee, 0x63, 0x10, 0x38, 0x72, 0xe0, 0xf5, 0x99, 0xdb, 0x42, 0x8e,
+];
 pub const MAX_MANIFEST: u64 = 64 * 1024;
 pub const MAX_EXE: u64 = 256 * 1024 * 1024;
 /// The files a manifest may name; the first is required.

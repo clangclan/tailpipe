@@ -158,7 +158,12 @@ fn queue_reports_unreachable_host() {
         JobState::Failed(msg) => assert!(msg.contains("연결할 수 없습니다"), "{msg}"),
         s => panic!("expected Failed, got {s:?} after {:?}", t.elapsed()),
     }
-    assert!(!q.busy());
+    // The worker thread exits just after it marks the job finished.
+    let t = Instant::now();
+    while q.busy() && t.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!q.busy(), "the worker should exit after the job fails");
 }
 
 #[test]

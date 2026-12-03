@@ -821,25 +821,34 @@ impl App {
         self.updater.start_checks(ctx);
     }
 
-    /// Take in the updater's news: a failure goes to the banner; an installed update starts the
-    /// new copy and closes this window without asking.
+    /// Take in the updater's news: a failure goes to the banner. An installed update starts the
+    /// new copy and closes this window without asking, once no transfer runs (one queued while
+    /// the install ran would otherwise be cut off).
     fn poll_updater(&mut self, ctx: &egui::Context) {
-        match self.updater.poll(ctx, self.queue.busy()) {
+        let busy = self.queue.busy();
+        match self.updater.poll(ctx, busy) {
             Some(Outcome::Failed(msg)) => self.tell(msg),
             Some(Outcome::Installed) => {
-                let exe = crate::install::Layout::system().exe();
-                match std::process::Command::new(&exe).spawn() {
-                    Ok(_) => {
-                        self.allow_close = true;
-                        ctx.send_viewport_cmd(ViewportCommand::Close);
-                    }
-                    Err(e) => {
-                        log::warn!("start {}: {e}", exe.display());
-                        self.tell(format!("업데이트를 설치했지만 {}을(를) 열지 못했습니다: {e}", exe.display()));
-                    }
+                if let Some(msg) = self.updater.notice_after_install(busy) {
+                    self.tell(msg);
                 }
             }
             None => {}
+        }
+        if self.updater.ready_to_restart(busy) {
+            let exe = crate::install::Layout::system().exe();
+            match std::process::Command::new(&exe).spawn() {
+                Ok(_) => {
+                    self.updater.restarted();
+                    self.allow_close = true;
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                }
+                Err(e) => {
+                    log::warn!("start {}: {e}", exe.display());
+                    let msg = self.updater.restart_failed(&e.to_string());
+                    self.tell(msg);
+                }
+            }
         }
     }
 

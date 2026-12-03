@@ -224,12 +224,12 @@ cargo test
 
 릴리스는 서명 키가 있는 PC에서 `tools/release.ps1`로 만듭니다.
 
-1. `Cargo.toml`의 버전을 올리고 `main`에 커밋해 푸시합니다.
+1. `Cargo.toml`의 버전을 올립니다. 창 그림 두 장(설정, 업데이트 화면)에 버전이 보이므로 `UPDATE_SNAPSHOTS=1`로 `cargo test --test gui_snapshots`를 실행해 다시 만든 뒤, `main`에 커밋해 푸시합니다.
 2. `.\tools\release.ps1`을 실행합니다. 스크립트는 다음을 합니다.
    - 빌드
    - `tailpipe-update.json`과 서명 만들기
-   - 태그 `v<버전>` 푸시
-   - GitHub 릴리스 만들기
+   - GitHub 릴리스와 태그 `v<버전>` 만들기
+   - 루트의 exe 두 개 바꾸기
 
 서명 키는 `%USERPROFILE%\.tailpipe-release\signing.key`에 있고, 저장소에는 넣지 않습니다. 앱에는 이 키의 공개 키가 들어 있습니다. 키를 잃으면 새 키를 넣은 버전을 PC마다 한 번 손으로 설치해야 하니, 안전한 곳에 백업해 두세요.
 
