@@ -103,6 +103,13 @@ tailpipe-cli addrs                         # 감지된 Tailscale 주소
 - 설치 위치: `%ProgramFiles%\Tailpipe\{tailpipe,tailpipe-cli}.exe`, 설정과 로그 `%ProgramData%\Tailpipe\`, 서비스 `tailpipe`, 방화벽 규칙 `Tailpipe`, 시작 메뉴와 (선택) 공용 바탕 화면 바로 가기, `HKLM\...\Uninstall\Tailpipe`.
 - `%ProgramData%\Tailpipe`와 서비스 설정 파일은 Administrators와 SYSTEM이 수정할 수 있고 일반 사용자는 읽을 수 있다. 설치·업데이트는 설정과 로그를 열어 링크 수, 소유자와 파일 자체의 DACL을 검사하고 검증된 핸들로 권한을 복구한다. 안전하게 보존할 수 없는 설치 파일은 제거하거나 별도 이름으로 옮긴다. 데이터 폴더 전체를 옮겨야 할 때는 기존·신규 공유 경로와 그 경로의 별칭을 먼저 검사하고, 공유 데이터를 옮기게 되면 설치를 중단한다.
 - 예전 `tsft` 서비스가 있으면 그 설정에서 키와 폴더를 가져오고, 설치할 때 예전 서비스와 `TSFT` 방화벽 규칙을 지운다. 예전 파일은 지우지 않는다.
+- 업데이트(`src/update.rs`, `src/gui/updater.rs`):
+  - 설치된 exe로 실행 중인 창만 확인한다. 시작하고 5초 뒤와 6시간마다 확인한다.
+  - GitHub 릴리스의 `latest/download/tailpipe-update.json`과 그 버전의 `.sig`를 받는다. API는 쓰지 않는다.
+  - 서명은 Ed25519로, `"Tailpipe update v1\0"` + json 바이트에 대해 확인한다. 공개 키는 `update::RELEASE_KEY`이다.
+  - 서명이 맞고 더 새 버전이면 상단 바에 업데이트 버튼을 띄운다.
+  - 버튼을 누르면 두 exe를 `%LOCALAPPDATA%\Tailpipe\update\<버전>\`에 받아 크기와 SHA-256을 확인한다. 그다음 받은 `tailpipe.exe`로 `admin install --plan`(`update: true`)을 UAC 한 번으로 실행하고, 설치된 새 exe를 띄운 뒤 창을 닫는다.
+  - 릴리스는 서명 키가 있는 PC에서 `tools/release.ps1`로 만든다. 키를 GitHub에 두지 않는다.
 - 전송 대기열은 기기마다 작업 하나씩 차례로 돌린다. 같은 이름 파일 묻기(#19)는 대기열이 창에 대화 상자를 띄우고 사용자의 답을 기다린다.
 
 ## 7. 테스트
