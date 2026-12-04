@@ -845,7 +845,8 @@ pub fn show(
     on_load: &mut dyn FnMut(LoadReq),
 ) -> TreeResponse {
     let mut actions: Vec<Action> = Vec::new();
-    let cols = columns(ui.available_width(), model.max_depth);
+    let width = ui.available_width();
+    let date_w = date_width(width, model.max_depth);
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         egui::ScrollArea::vertical().id_salt(id).auto_shrink([false, false]).show_rows(
@@ -857,7 +858,10 @@ pub fn show(
                     let row = model.rows()[i];
                     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::hover());
                     match row.kind {
-                        RowKind::Node => draw_node(ui, model, pal, id, row, rect, cols, &mut actions),
+                        RowKind::Node => {
+                            let cols = (date_w, size_width(width, row.depth, date_w));
+                            draw_node(ui, model, pal, id, row, rect, cols, &mut actions)
+                        }
                         RowKind::Message => draw_message(ui, model, pal, row, rect, &mut actions),
                     }
                 }
@@ -894,23 +898,28 @@ pub fn show(
 }
 
 /// The least room a name keeps before the date and size columns give way.
-const NAME_MIN: f32 = 120.0;
+const NAME_MIN: f32 = 72.0;
+/// The size column: fits "≥ 1023.9 MB".
+pub const SIZE_W: f32 = 68.0;
+/// The date column.
+pub const DATE_W: f32 = 118.0;
 
-/// The widths of the date and size columns of a pane `width` wide whose deepest row is at
-/// `depth`: the date only in a wide pane, and neither where the names would get less than
-/// [`NAME_MIN`] (the date gives way first).
-pub fn columns(width: f32, depth: u16) -> (f32, f32) {
+/// The room left for a name on a row at `depth` of a pane `width` wide.
+fn name_room(width: f32, depth: u16, date: f32, size: f32) -> f32 {
     // See `draw_node`: margins, the indent, the chevron and the icon before the name.
     let before_name = 6.0 + (f32::from(depth) + 1.0) * INDENT + 2.0 + 22.0;
-    let name = |date: f32, size: f32| width - 10.0 - date - size - 8.0 - before_name;
-    let date = if width > 420.0 { 118.0 } else { 0.0 };
-    if name(date, 78.0) >= NAME_MIN {
-        (date, 78.0)
-    } else if name(0.0, 78.0) >= NAME_MIN {
-        (0.0, 78.0)
-    } else {
-        (0.0, 0.0)
-    }
+    width - 10.0 - date - size - 8.0 - before_name
+}
+
+/// The date column of a pane `width` wide whose deepest open row is at `deepest`: only in a
+/// wide pane, and only while that row keeps [`NAME_MIN`] next to the date and the size.
+pub fn date_width(width: f32, deepest: u16) -> f32 {
+    if width > 420.0 && name_room(width, deepest, DATE_W, SIZE_W) >= NAME_MIN { DATE_W } else { 0.0 }
+}
+
+/// The size column of a row at `depth`: none where its name would get less than [`NAME_MIN`].
+pub fn size_width(width: f32, depth: u16, date: f32) -> f32 {
+    if name_room(width, depth, date, SIZE_W) >= NAME_MIN { SIZE_W } else { 0.0 }
 }
 
 /// Draw a size right-aligned at `right`: a growing folder total with a small spinner after it,
@@ -1477,13 +1486,18 @@ mod tests {
 
     #[test]
     fn the_name_keeps_room_before_the_size_column() {
-        // Wide panes show the date and the size; deep rows give up the date first, then the size.
-        assert_eq!(columns(500.0, 2), (118.0, 78.0));
-        assert_eq!(columns(500.0, 8), (0.0, 78.0));
-        assert_eq!(columns(500.0, 14), (0.0, 0.0));
-        assert_eq!(columns(320.0, 1), (0.0, 78.0));
-        // The explorer's folder pane: names would get less than 120 px next to sizes.
-        assert_eq!(columns(250.0, 0), (0.0, 0.0));
+        // The date shows in wide panes while every open row keeps room for its name.
+        assert_eq!(date_width(500.0, 2), DATE_W);
+        assert_eq!(date_width(500.0, 10), 0.0);
+        assert_eq!(date_width(400.0, 0), 0.0, "narrow panes have no date");
+        // The size is decided row by row: deep rows give it up, shallow ones keep it.
+        assert_eq!(size_width(500.0, 14, 0.0), SIZE_W);
+        assert_eq!(size_width(500.0, 17, 0.0), 0.0);
+        assert_eq!(size_width(320.0, 1, 0.0), SIZE_W);
+        // The explorer's folder pane (about 250 px): sizes on the first three levels.
+        assert_eq!(size_width(250.0, 0, 0.0), SIZE_W);
+        assert_eq!(size_width(250.0, 2, 0.0), SIZE_W);
+        assert_eq!(size_width(250.0, 3, 0.0), 0.0);
     }
 
     #[test]

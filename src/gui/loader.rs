@@ -17,18 +17,7 @@ use crossbeam_channel::{Receiver, Sender, unbounded};
 use super::source::{Dir, DirSize, SizeEvent, SizeFeed, Source};
 use super::tree::{LoadReq, NodeId};
 
-// TODO(merge): use `crate::dirsize::BackgroundGuard` (added by the dirsize fixes) and delete this
-// stand-in, which keeps the same signature and does nothing.
-mod background {
-    /// Background I/O priority for the current thread until dropped (stand-in: does nothing).
-    pub struct BackgroundGuard;
-    impl BackgroundGuard {
-        pub fn enter() -> BackgroundGuard {
-            BackgroundGuard
-        }
-    }
-}
-use background::BackgroundGuard;
+use crate::dirsize::BackgroundGuard;
 
 /// Which tree and node a result belongs to, and the request generation it answers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
