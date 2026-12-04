@@ -139,8 +139,7 @@ impl Loader {
                 .name(format!("list-{i}"))
                 .spawn(move || {
                     for job in rx {
-                        let (result, feed) = match catch_unwind(AssertUnwindSafe(|| job.source.list_sized(&job.path)))
-                        {
+                        let (result, feed) = match catch_unwind(AssertUnwindSafe(|| job.source.list_sized(&job.path))) {
                             Ok(Ok(l)) => (Ok(l.dir), l.sizes),
                             Ok(Err(e)) => (Err(super::fmt::error(&e)), None),
                             Err(_) => (Err("목록을 읽다가 내부 오류가 났습니다".to_string()), None),
@@ -468,7 +467,10 @@ mod tests {
         loader.poll();
         let later = wait_until(&loader, |g| g.iter().filter(|l| l.key.tree == 3).count() >= 3);
         assert!(later.iter().all(|l| l.key.tree == 3 || l.key.generation == 2), "{later:?}");
-        assert!(later.iter().any(|l| l.key.tree == 3 && matches!(l.event, Event::Size { .. })), "the other walk goes on");
+        assert!(
+            later.iter().any(|l| l.key.tree == 3 && matches!(l.event, Event::Size { .. })),
+            "the other walk goes on"
+        );
     }
 
     #[test]

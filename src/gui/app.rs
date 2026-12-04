@@ -17,7 +17,7 @@ use super::conflict_dialog::ConflictDialog;
 use super::devices_panel::{Choice, DeviceList, Peer};
 use super::explorer::FileTable;
 use super::history::History;
-use super::loader::{Event, Loader};
+use super::loader::{Event, Loaded, Loader};
 use super::measure::Measurer;
 use super::paint;
 use super::queue::{ConflictAsk, Direction, JobSpec, JobState, JobView, Queue};
@@ -86,6 +86,16 @@ pub type FileDialog = Arc<dyn Fn() -> Vec<PathBuf> + Send + Sync>;
 /// The single root of a peer's tree.
 pub fn share_root() -> RootSpec {
     RootSpec { label: "공유 폴더".into(), path: String::new(), icon: NodeIcon::Share, style: PathStyle::Posix }
+}
+
+/// Hand a loader result to the tree it belongs to.
+fn tree_event(t: &mut TreeModel, l: Loaded) {
+    let (node, g) = (l.key.node, l.key.generation);
+    match l.event {
+        Event::Listed { result, sized } => t.apply_listing(node, g, result, sized),
+        Event::Size { name, size } => t.apply_size(node, g, &name, size),
+        Event::SizesEnd => t.sizes_end(node, g),
+    }
 }
 
 /// Makes the listing source for a peer (tests pass a fake).
@@ -442,30 +452,39 @@ impl App {
 
     fn pump(&mut self) {
         for l in self.local_loader.poll() {
-            let Event::Listed { result, .. } = l.event else { continue };
-            self.local_inflight = self.local_inflight.saturating_sub(1);
-            self.local.apply(l.key.node, l.key.generation, result);
+            if matches!(l.event, Event::Listed { .. }) {
+                self.local_inflight = self.local_inflight.saturating_sub(1);
+            }
+            tree_event(&mut self.local, l);
         }
         if let Some(roots) = self.roots_rx.try_iter().last() {
             self.local.set_roots(roots);
         }
         for l in self.remote_loader.poll() {
-            let Event::Listed { result, .. } = l.event else { continue };
-            self.remote_inflight = self.remote_inflight.saturating_sub(1);
+            let listed = matches!(l.event, Event::Listed { .. });
+            if listed {
+                self.remote_inflight = self.remote_inflight.saturating_sub(1);
+            }
             let k = l.key;
             let Some(r) = self.remote.as_mut() else { continue };
             if k.tree == r.tree_key {
-                r.tree.apply(k.node, k.generation, result);
+                tree_event(&mut r.tree, l);
             } else if k.tree == r.folders_key {
-                r.folders.apply(k.node, k.generation, result);
+                tree_event(&mut r.folders, l);
                 // Mark the open folder once its row exists.
-                if r.folders.selected_one().is_none()
+                if listed
+                    && r.folders.selected_one().is_none()
                     && let Some(id) = r.folders.find(&r.table.path)
                 {
                     r.folders.select(id, Mods::default());
                 }
             } else if k.tree == r.table_key {
-                r.table.apply(k.generation, result);
+                let (t, g) = (&mut r.table, k.generation);
+                match l.event {
+                    Event::Listed { result, sized } => t.apply_listing(g, result, sized),
+                    Event::Size { name, size } => t.apply_size(g, &name, size),
+                    Event::SizesEnd => t.sizes_end(g),
+                }
             }
         }
         self.devices.poll();
@@ -756,11 +775,15 @@ impl App {
         self.settle();
     }
 
-    /// Wait (up to 5 s) until every requested listing has arrived and been applied.
+    /// Wait (up to 5 s) until every requested listing, and the folder sizes that follow it,
+    /// has arrived and been applied.
     pub fn settle(&mut self) {
         self.flush();
         let t = Instant::now();
-        while self.local_inflight + self.remote_inflight > 0 && t.elapsed() < Duration::from_secs(5) {
+        let busy = |a: &Self| {
+            a.local_inflight + a.remote_inflight > 0 || !a.local_loader.is_idle() || !a.remote_loader.is_idle()
+        };
+        while busy(self) && t.elapsed() < Duration::from_secs(5) {
             self.pump();
             self.flush();
             std::thread::sleep(Duration::from_millis(2));

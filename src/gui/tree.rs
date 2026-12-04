@@ -8,9 +8,9 @@ use eframe::egui::{self, Align2, Color32, FontId, Id, Rect, Sense, Stroke, Ui, p
 use egui_phosphor::regular as icon;
 
 use super::fmt;
-use super::source::{Dir, DirSize};
 #[cfg(test)]
 use super::source::Entry;
+use super::source::{Dir, DirSize};
 use super::theme::{INDENT, Palette, ROW_H};
 
 pub type NodeId = usize;
