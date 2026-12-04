@@ -26,6 +26,182 @@ pub struct TcpInfo {
 
 /// The OS's statistics for `s`, or `None` where unsupported.
 pub fn query(s: &TcpStream) -> Option<TcpInfo> {
-    let _ = s;
-    None // implemented in the core task (plan Task 1)
+    imp::query(s)
+}
+
+#[cfg(windows)]
+mod imp {
+    use super::TcpInfo;
+    use std::net::TcpStream;
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{SIO_TCP_INFO, SOCKET, TCP_INFO_v0, WSAIoctl};
+
+    pub fn query(s: &TcpStream) -> Option<TcpInfo> {
+        let version: u32 = 0;
+        // SAFETY: TCP_INFO_v0 is plain data; all-zero is a valid value.
+        let mut out: TCP_INFO_v0 = unsafe { std::mem::zeroed() };
+        let mut returned = 0u32;
+        // SAFETY: both buffers live across the synchronous call (no OVERLAPPED) and their
+        // sizes are passed exactly; the socket handle is owned by `s` and open.
+        let r = unsafe {
+            WSAIoctl(
+                s.as_raw_socket() as SOCKET,
+                SIO_TCP_INFO,
+                (&raw const version).cast(),
+                size_of::<u32>() as u32,
+                (&raw mut out).cast(),
+                size_of::<TCP_INFO_v0>() as u32,
+                &mut returned,
+                std::ptr::null_mut(),
+                None,
+            )
+        };
+        if r != 0 || (returned as usize) < size_of::<TCP_INFO_v0>() {
+            return None;
+        }
+        Some(TcpInfo {
+            rtt_us: out.RttUs,
+            min_rtt_us: out.MinRttUs,
+            bytes_out: out.BytesOut,
+            bytes_in: out.BytesIn,
+            bytes_retrans: out.BytesRetrans as u64,
+            cwnd: out.Cwnd,
+            mss: out.Mss,
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod imp {
+    use super::TcpInfo;
+    use std::net::TcpStream;
+    use std::os::fd::AsRawFd;
+
+    /// The kernel's `struct tcp_info` (include/uapi/linux/tcp.h) up to `tcpi_bytes_retrans`
+    /// (Linux 4.19). `libc::tcp_info` stops earlier, so the prefix is declared here and the
+    /// length the kernel returns says which fields it filled.
+    #[repr(C)]
+    #[derive(Default)]
+    #[allow(dead_code)] // the layout needs every field; only some are read
+    struct KernelTcpInfo {
+        u8s: [u8; 8],
+        rto: u32,
+        ato: u32,
+        snd_mss: u32,
+        rcv_mss: u32,
+        unacked: u32,
+        sacked: u32,
+        lost: u32,
+        retrans: u32,
+        fackets: u32,
+        last_data_sent: u32,
+        last_ack_sent: u32,
+        last_data_recv: u32,
+        last_ack_recv: u32,
+        pmtu: u32,
+        rcv_ssthresh: u32,
+        rtt: u32,
+        rttvar: u32,
+        snd_ssthresh: u32,
+        snd_cwnd: u32,
+        advmss: u32,
+        reordering: u32,
+        rcv_rtt: u32,
+        rcv_space: u32,
+        total_retrans: u32,
+        pacing_rate: u64,
+        max_pacing_rate: u64,
+        bytes_acked: u64,
+        bytes_received: u64,
+        segs_out: u32,
+        segs_in: u32,
+        notsent_bytes: u32,
+        min_rtt: u32,
+        data_segs_in: u32,
+        data_segs_out: u32,
+        delivery_rate: u64,
+        busy_time: u64,
+        rwnd_limited: u64,
+        sndbuf_limited: u64,
+        delivered: u32,
+        delivered_ce: u32,
+        bytes_sent: u64,
+        bytes_retrans: u64,
+    }
+
+    const _: () = assert!(size_of::<KernelTcpInfo>() == 216);
+    const _: () = assert!(std::mem::offset_of!(KernelTcpInfo, bytes_acked) == 120);
+
+    pub fn query(s: &TcpStream) -> Option<TcpInfo> {
+        let mut k = KernelTcpInfo::default();
+        let mut len = size_of::<KernelTcpInfo>() as libc::socklen_t;
+        // SAFETY: the buffer is plain data of `len` bytes; the kernel writes at most `len`.
+        let r =
+            unsafe { libc::getsockopt(s.as_raw_fd(), libc::SOL_TCP, libc::TCP_INFO, (&raw mut k).cast(), &mut len) };
+        let len = len as usize;
+        let has = |end: usize| len >= end;
+        // Fields up to tcpi_bytes_received (Linux 4.1) are required.
+        if r != 0 || !has(std::mem::offset_of!(KernelTcpInfo, segs_out)) {
+            return None;
+        }
+        let min_rtt = if has(std::mem::offset_of!(KernelTcpInfo, data_segs_in)) { k.min_rtt } else { 0 };
+        let (out, retrans) = if has(size_of::<KernelTcpInfo>()) {
+            (k.bytes_sent, k.bytes_retrans)
+        } else {
+            // Older kernels: acknowledged bytes, retransmissions estimated from segments.
+            (k.bytes_acked, k.total_retrans as u64 * k.snd_mss as u64)
+        };
+        Some(TcpInfo {
+            rtt_us: k.rtt,
+            min_rtt_us: min_rtt,
+            bytes_out: out,
+            bytes_in: k.bytes_received,
+            bytes_retrans: retrans,
+            cwnd: k.snd_cwnd.saturating_mul(k.snd_mss),
+            mss: k.snd_mss,
+        })
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+mod imp {
+    use super::TcpInfo;
+    use std::net::TcpStream;
+
+    pub fn query(_: &TcpStream) -> Option<TcpInfo> {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn loopback_counts_bytes() {
+        use super::query;
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+
+        const N: usize = 4 << 20;
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut a = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (mut b, _) = l.accept().unwrap();
+        let reader = std::thread::spawn(move || {
+            let mut buf = vec![0u8; 1 << 20];
+            let mut got = 0;
+            while got < N {
+                let n = b.read(&mut buf).unwrap();
+                assert!(n > 0, "early EOF");
+                got += n;
+            }
+            b
+        });
+        a.write_all(&vec![7u8; N]).unwrap();
+        let b = reader.join().unwrap();
+        let ia = query(&a).expect("TCP info for the writer");
+        let ib = query(&b).expect("TCP info for the reader");
+        assert!(ia.bytes_out >= N as u64, "writer bytes_out {}", ia.bytes_out);
+        assert!(ib.bytes_in >= N as u64, "reader bytes_in {}", ib.bytes_in);
+        assert!(ia.mss > 0, "mss {}", ia.mss);
+    }
 }

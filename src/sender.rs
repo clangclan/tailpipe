@@ -30,12 +30,12 @@ use crate::fsio;
 use crate::manifest::SourceEntry;
 use crate::pool::{Block, SlabPool};
 use crate::proto::{
-    BlockHeader, FileEntry, MANIFEST_BATCH_MAX, Msg, REC_HDR_LEN, SESSION_FID, SessionTotals, action, bflag, comp_algo,
-    file_status, rec,
+    BLOCK_HDR_LEN, BlockHeader, FileEntry, MANIFEST_BATCH_MAX, Msg, REC_HDR_LEN, SESSION_FID, SessionTotals, action,
+    bflag, comp_algo, file_status, rec,
 };
 use crate::records::{open_data, put_header, put_record};
 use crate::session::{Params, Summary, peer_failed, spawn_in};
-use crate::telemetry::{Printer, Stats};
+use crate::telemetry::{Printer, Stats, TcpTracker};
 
 /// Maximum sealed-but-unacknowledged blocks (spec §7.2 ring buffer).
 const WINDOW: usize = 256;
@@ -46,6 +46,8 @@ const MIN_CHUNK: usize = 64 * 1024;
 /// Small files are grouped into read units of about this many slabs.
 const UNIT_SLABS: u64 = 4;
 const STALL_TIMEOUT: Duration = Duration::from_secs(60);
+/// Block payloads go to the socket in pieces of at most this many bytes.
+const IO_SLICE: usize = 256 << 10;
 pub(crate) const MAX_NACKS: u32 = 8;
 const FINISH_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_ABORT_MSG: usize = 512;
@@ -260,6 +262,8 @@ pub fn run(
     let started = Instant::now();
     ensure!(entries.len() < SESSION_FID as usize, "too many entries in one session");
     let stats = p.stats.clone();
+    stats.streams.store(p.streams as u64, Ordering::Relaxed);
+    stats.slab.store(p.slab as u64, Ordering::Relaxed);
     let pool = Arc::new(SlabPool::new(p.t.max_pool_slabs_tx, p.slab));
     let sh = Shared {
         entries: &entries,
@@ -541,9 +545,18 @@ fn data_phase(ctrl: &Control, sh: &Shared, conns: &SendConns, units: Vec<Unit>) 
     Ok(())
 }
 
+/// The data phase is stuck when neither an acknowledgement arrived nor bytes went onto the
+/// data connections for longer than `limit` (auto-tune §6.4: a slow link with big blocks
+/// keeps writing bytes long before the next ACK).
+fn stalled(last_ack: Instant, last_bytes: Instant, now: Instant, limit: Duration) -> bool {
+    now.saturating_duration_since(last_ack) > limit && now.saturating_duration_since(last_bytes) > limit
+}
+
 /// Control-plane loop of the data phase: ACK/NACK bookkeeping and stall detection.
 fn coordinate(ctrl: &Control, sh: &Shared, win_rx: &Receiver<()>, retx: &Sender<u64>, readers: usize) -> Result<()> {
-    let mut last_progress = Instant::now();
+    let mut last_ack = Instant::now();
+    let mut last_bytes = last_ack;
+    let mut wire = Stats::get(&sh.stats.wire_bytes);
     let mut acked = 0u64;
     loop {
         if sh.readers_done.load(Ordering::SeqCst) == readers && sh.inflight.lock().unwrap().is_empty() {
@@ -560,7 +573,7 @@ fn coordinate(ctrl: &Control, sh: &Shared, win_rx: &Receiver<()>, retx: &Sender<
                         acked += 1;
                     }
                 }
-                last_progress = Instant::now();
+                last_ack = Instant::now();
                 if let Some(n) = sh.p.t.debug_abort_after_acks
                     && acked >= n
                 {
@@ -584,7 +597,13 @@ fn coordinate(ctrl: &Control, sh: &Shared, win_rx: &Receiver<()>, retx: &Sender<
             Some(m) => bail!("unexpected {} during the data transfer", m.type_name()),
             None => {}
         }
-        if last_progress.elapsed() > STALL_TIMEOUT {
+        let now = Instant::now();
+        let w = Stats::get(&sh.stats.wire_bytes);
+        if w != wire {
+            wire = w;
+            last_bytes = now;
+        }
+        if stalled(last_ack, last_bytes, now, STALL_TIMEOUT) {
             let mut stale_streams = HashSet::new();
             let mut n = 0;
             for (seq, f) in sh.inflight.lock().unwrap().iter_mut() {
@@ -599,7 +618,7 @@ fn coordinate(ctrl: &Control, sh: &Shared, win_rx: &Receiver<()>, retx: &Sender<
             }
             if n > 0 {
                 log::warn!(
-                    "no acknowledgement for {}s; resending {n} blocks and reconnecting streams {stale_streams:?}",
+                    "no acknowledgement and no data written for {}s; resending {n} blocks and reconnecting streams {stale_streams:?}",
                     STALL_TIMEOUT.as_secs()
                 );
                 let socks = sh.socks.lock().unwrap();
@@ -609,7 +628,7 @@ fn coordinate(ctrl: &Control, sh: &Shared, win_rx: &Receiver<()>, retx: &Sender<
                     }
                 }
             }
-            last_progress = Instant::now();
+            (last_ack, last_bytes) = (now, now);
         }
     }
 }
@@ -971,7 +990,15 @@ fn zstd_worker(sh: &Shared, rx: Receiver<Block>, tx: Sender<Block>) -> Result<()
     Ok(())
 }
 
-fn write_block(sock: &mut TcpStream, b: &Block, hash: u64) -> std::io::Result<()> {
+/// Write one block: the header, then the payload in pieces of at most [`IO_SLICE`] bytes.
+/// `on_piece(sock, n)` runs after each piece with the bytes it put on the wire, so the
+/// counters move while a large block is still being written (auto-tune §5).
+fn write_block(
+    sock: &mut TcpStream,
+    b: &Block,
+    hash: u64,
+    mut on_piece: impl FnMut(&TcpStream, u64),
+) -> std::io::Result<()> {
     let h = BlockHeader {
         seq: b.seq,
         flags: b.flags,
@@ -981,12 +1008,25 @@ fn write_block(sock: &mut TcpStream, b: &Block, hash: u64) -> std::io::Result<()
         hash,
     };
     sock.write_all(&h.encode())?;
-    sock.write_all(&b.buf[..b.len])
+    // The header is counted with the first slice (an empty payload is one empty slice).
+    let mut extra = BLOCK_HDR_LEN as u64;
+    let payload = &b.buf[..b.len];
+    for piece in payload.chunks(IO_SLICE) {
+        sock.write_all(piece)?;
+        on_piece(sock, extra + piece.len() as u64);
+        extra = 0;
+    }
+    if extra > 0 {
+        on_piece(sock, extra);
+    }
+    Ok(())
 }
 
 fn stream_worker(sh: &Shared, idx: u8, conns: &SendConns, rx: Receiver<Block>, retx: Sender<u64>) -> Result<()> {
     let mut sock = conns.get(idx, true)?;
     sh.set_sock(idx, &sock);
+    let st = &sh.stats;
+    let mut tracker = TcpTracker::new();
     let mut written = 0u64;
     while let Some(b) = abort::recv(&rx, &sh.ab)? {
         let hash = b.hash;
@@ -1003,7 +1043,11 @@ fn stream_worker(sh: &Shared, idx: u8, conns: &SendConns, rx: Receiver<Block>, r
             hash
         };
         loop {
-            match write_block(&mut sock, &b, hash) {
+            let on_piece = |s: &TcpStream, n: u64| {
+                Stats::add(&st.wire_bytes, n);
+                tracker.sample(s, st, idx, false);
+            };
+            match write_block(&mut sock, &b, hash, on_piece) {
                 Ok(()) => break,
                 Err(e) => {
                     if sh.ab.is_set() {
@@ -1011,6 +1055,8 @@ fn stream_worker(sh: &Shared, idx: u8, conns: &SendConns, rx: Receiver<Block>, r
                         return Err(sh.ab.err());
                     }
                     log::warn!("data stream {idx} failed ({e}); reconnecting");
+                    tracker.sample(&sock, st, idx, true);
+                    tracker.reconnected();
                     let _ = sock.shutdown(Shutdown::Both);
                     sh.requeue_stream(idx, &retx);
                     sock = match conns.get(idx, false) {
@@ -1029,8 +1075,7 @@ fn stream_worker(sh: &Shared, idx: u8, conns: &SendConns, rx: Receiver<Block>, r
         {
             let _ = retx.send(b.seq);
         }
-        let st = &sh.stats;
-        // Block counters once per block; only the wire counts every resend.
+        // Block counters once per block; only the wire counts every resend (per piece, above).
         if !b.retransmit {
             Stats::add(&st.blocks, 1);
             Stats::add(&st.raw_bytes, b.raw_len as u64);
@@ -1039,7 +1084,6 @@ fn stream_worker(sh: &Shared, idx: u8, conns: &SendConns, rx: Receiver<Block>, r
                 Stats::add(&st.bypass_blocks, 1);
             }
         }
-        Stats::add(&st.wire_bytes, (crate::proto::BLOCK_HDR_LEN + b.len) as u64);
         sh.pool.release(b.buf);
         written += 1;
         if idx == 0 && sh.p.t.debug_drop_stream_after == Some(written) {
@@ -1049,6 +1093,7 @@ fn stream_worker(sh: &Shared, idx: u8, conns: &SendConns, rx: Receiver<Block>, r
     }
     let _ = sock.write_all(&BlockHeader::eos().encode());
     let _ = sock.shutdown(Shutdown::Write);
+    tracker.sample(&sock, st, idx, true);
     Ok(())
 }
 
@@ -1078,5 +1123,20 @@ mod tests {
         // A second NACK while it waits for a reader changes nothing.
         assert!(!f.on_nack());
         assert_eq!(f.nacks, 2);
+    }
+
+    #[test]
+    fn stall_check_counts_written_bytes() {
+        let limit = Duration::from_secs(60);
+        let t0 = Instant::now();
+        let now = t0 + Duration::from_secs(100);
+        // No ACK for 100 s, but bytes went out 10 s ago: a slow link, not a stall.
+        assert!(!stalled(t0, now - Duration::from_secs(10), now, limit));
+        // A recent ACK alone is progress too.
+        assert!(!stalled(now - Duration::from_secs(5), t0, now, limit));
+        // Neither for longer than the limit: stalled.
+        assert!(stalled(t0, t0 + Duration::from_secs(30), now, limit));
+        // Exactly at the limit is not yet a stall.
+        assert!(!stalled(now - limit, now - limit, now, limit));
     }
 }

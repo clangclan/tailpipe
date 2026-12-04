@@ -350,6 +350,27 @@ fn caller_sees_progress_through_shared_stats() {
 }
 
 #[test]
+fn push_reports_tcp_and_wire_bytes() {
+    let dir = scratch("tcp-wire");
+    let root = dir.join("root");
+    let src = dir.join("src");
+    write(&src.join("random.bin"), &random(32, 32 * MIB));
+    let srv = TestServer::start(&root, |_| {});
+    let stats = Arc::new(Stats::default());
+    let opts = Options { stats: Some(stats.clone()), streams: Some(3), slab_mib: Some(2), ..quiet() };
+    let s = push(&srv, &slash(&src), "", &opts).unwrap();
+    assert_eq!(s.files_transferred, 1);
+    let snap = stats.snapshot();
+    assert!(snap.wire_bytes >= 32 * MIB as u64, "wire bytes {}", snap.wire_bytes);
+    if cfg!(windows) {
+        assert!(snap.net_known, "no TCP counters reported");
+        assert!(snap.tcp_out >= 32 * MIB as u64, "tcp out {}", snap.tcp_out);
+    }
+    assert_eq!(snap.streams, 3);
+    assert_eq!(snap.slab, 2 * MIB as u64);
+}
+
+#[test]
 fn two_eight_stream_pushes_allow_concurrent_listings_and_probes() {
     let dir = scratch("eight-stream-concurrent");
     let src = dir.join("source.bin");
