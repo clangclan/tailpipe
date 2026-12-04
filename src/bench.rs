@@ -89,7 +89,7 @@ impl std::fmt::Display for BenchError {
         match self {
             BenchError::Busy => write!(f, "the peer is busy with another transfer"),
             BenchError::Denied(m) => write!(f, "{m}"),
-            BenchError::Unsupported(m) => write!(f, "the peer's Tailpipe cannot measure (0.4.0 or newer needed): {m}"),
+            BenchError::Unsupported(m) => write!(f, "the peer's Tailpipe cannot measure (0.4.1 or newer needed): {m}"),
         }
     }
 }
@@ -456,7 +456,7 @@ mod tests {
         let old = explain(refused(status::INTERNAL, "unknown operation 4"));
         assert_eq!(
             format!("{old:#}"),
-            "the peer's Tailpipe cannot measure (0.4.0 or newer needed): unknown operation 4"
+            "the peer's Tailpipe cannot measure (0.4.1 or newer needed): unknown operation 4"
         );
         assert_eq!(
             format!("{}", explain(refused(status::BUSY, "1 sessions already running"))),

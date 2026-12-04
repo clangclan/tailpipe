@@ -113,7 +113,7 @@ pub fn error(e: &anyhow::Error) -> String {
         return match b {
             BenchError::Busy => "상대가 다른 전송 중이라 측정할 수 없습니다".into(),
             BenchError::Denied(m) => format!("상대 PC가 측정을 거부했습니다: {m}"),
-            BenchError::Unsupported(_) => "상대 Tailpipe가 측정을 지원하지 않습니다(0.4.0 이상 필요)".into(),
+            BenchError::Unsupported(_) => "상대 Tailpipe가 측정을 지원하지 않습니다(0.4.1 이상 필요)".into(),
         };
     }
     if let Some(r) = e.downcast_ref::<crate::client::Refused>() {
@@ -218,7 +218,7 @@ mod tests {
         let denied = anyhow::Error::new(BenchError::Denied("nothing is shared".into()));
         assert_eq!(error(&denied), "상대 PC가 측정을 거부했습니다: nothing is shared");
         let old = anyhow::Error::new(BenchError::Unsupported("unknown operation 4".into())).context("bench");
-        assert_eq!(error(&old), "상대 Tailpipe가 측정을 지원하지 않습니다(0.4.0 이상 필요)");
+        assert_eq!(error(&old), "상대 Tailpipe가 측정을 지원하지 않습니다(0.4.1 이상 필요)");
     }
 
     #[test]
