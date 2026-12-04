@@ -35,6 +35,7 @@ const ERROR_SERVICE_NOT_ACTIVE: i32 = 1062;
 const ERROR_SERVICE_MARKED_FOR_DELETE: i32 = 1072;
 const ERROR_INVALID_SERVICE_CONTROL: i32 = 1052;
 const ERROR_CALL_NOT_IMPLEMENTED: i32 = 120;
+const ERROR_SERVICE_CANNOT_ACCEPT_CTRL: i32 = 1061;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const NEED_ADMIN: &str = "open the service manager (this needs administrator rights)";
 const STOP_IF_IDLE: u32 = 128;
@@ -276,7 +277,8 @@ pub enum IdleStop {
     Accepted,
     /// It has a session (another PC is using it) and keeps running.
     Busy,
-    /// It does not know the control: a service from 0.4.0 or older.
+    /// It did not start stopping: a service from before 0.4.1 (it ignores the control), or
+    /// a busy one whose answer Windows did not pass back. Its connections decide.
     Unsupported,
 }
 
@@ -292,23 +294,66 @@ pub fn request_stop_if_idle(name: &str, wait: Duration) -> Result<IdleStop> {
         match svc.query_status()?.current_state {
             ServiceState::Stopped => return Ok(IdleStop::NotRunning),
             ServiceState::Running => {
-                return match svc.notify(UserEventCode::from_raw(STOP_IF_IDLE)?) {
-                    Ok(_) => Ok(IdleStop::Accepted),
-                    Err(e) => match os_code(&e) {
-                        Some(ERROR_SERVICE_NOT_ACTIVE) => Ok(IdleStop::NotRunning),
-                        Some(c) if c == ERROR_BUSY as i32 => Ok(IdleStop::Busy),
-                        // A handler that does not know a user control answers
-                        // ERROR_CALL_NOT_IMPLEMENTED; the service manager reports it to the
-                        // caller as ERROR_INVALID_SERVICE_CONTROL. Both mean "an older service".
-                        Some(ERROR_INVALID_SERVICE_CONTROL | ERROR_CALL_NOT_IMPLEMENTED) => Ok(IdleStop::Unsupported),
-                        _ => Err(e).context("ask the sharing service to stop when idle"),
-                    },
+                let (reply, error) = match svc.notify(UserEventCode::from_raw(STOP_IF_IDLE)?) {
+                    Ok(_) => (idle_answer(Ok(state_after_idle_stop(&svc)?)), None),
+                    Err(e) => (idle_answer(Err(os_code(&e))), Some(e)),
                 };
+                match (reply, error) {
+                    (IdleReply::Answer(answer), _) => return Ok(answer),
+                    (IdleReply::Again, _) => {}
+                    (IdleReply::Failed, e) => {
+                        return Err(anyhow::Error::from(e.expect("only a failed control is an error")))
+                            .context("ask the sharing service to stop when idle");
+                    }
+                }
             }
             _ => {}
         }
         if Instant::now() >= deadline {
             bail!("공유 서비스가 {}초 안에 시작이나 중지를 끝내지 않아 업데이트하지 않았습니다.", wait.as_secs());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// What the answer to [`STOP_IF_IDLE`] means.
+#[derive(Debug, PartialEq, Eq)]
+enum IdleReply {
+    Answer(IdleStop),
+    /// The service went pending meanwhile: wait for it to settle and ask again.
+    Again,
+    Failed,
+}
+
+/// What the answer to [`STOP_IF_IDLE`] means: the state of the service right after it, or the
+/// error code the call failed with. Windows does not always pass the handler's answer back: a
+/// 0.3.0 service ignores the control and the call still succeeds. So only a service that has
+/// started stopping took it; one still running did not stop (an older service, or a busy one
+/// whose answer was lost), and the installer then looks at its connections.
+fn idle_answer(reply: std::result::Result<ServiceState, Option<i32>>) -> IdleReply {
+    match reply {
+        Ok(ServiceState::StopPending | ServiceState::Stopped) => IdleReply::Answer(IdleStop::Accepted),
+        Ok(_) => IdleReply::Answer(IdleStop::Unsupported),
+        Err(Some(ERROR_SERVICE_NOT_ACTIVE)) => IdleReply::Answer(IdleStop::NotRunning),
+        Err(Some(c)) if c == ERROR_BUSY as i32 => IdleReply::Answer(IdleStop::Busy),
+        // A handler that does not know a user control answers ERROR_CALL_NOT_IMPLEMENTED; the
+        // service manager may report it as ERROR_INVALID_SERVICE_CONTROL.
+        Err(Some(ERROR_INVALID_SERVICE_CONTROL | ERROR_CALL_NOT_IMPLEMENTED)) => {
+            IdleReply::Answer(IdleStop::Unsupported)
+        }
+        Err(Some(ERROR_SERVICE_CANNOT_ACCEPT_CTRL)) => IdleReply::Again,
+        Err(_) => IdleReply::Failed,
+    }
+}
+
+/// The state of `svc` after it was sent [`STOP_IF_IDLE`]. A service that takes it reports
+/// `StopPending` before its handler returns; a second is allowed for that to show.
+fn state_after_idle_stop(svc: &Service) -> Result<ServiceState> {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        let state = svc.query_status().context("query the sharing service")?.current_state;
+        if state != ServiceState::Running || Instant::now() >= deadline {
+            return Ok(state);
         }
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -475,8 +520,11 @@ pub fn split_command_line(line: &OsStr) -> Vec<OsString> {
     }
 }
 
+/// `netsh` from System32 by full path: a bare name is looked up first in the folder of the
+/// running exe, which for the installer can be a folder the user writes to.
 fn netsh() -> std::process::Command {
-    let mut c = std::process::Command::new("netsh");
+    let system_root = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| r"C:\Windows".into());
+    let mut c = std::process::Command::new(system_root.join(r"System32\netsh.exe"));
     c.creation_flags(CREATE_NO_WINDOW);
     c
 }
@@ -529,6 +577,34 @@ pub fn firewall_delete(rule: &str) {
 mod tests {
     use super::*;
     use windows_sys::Win32::NetworkManagement::IpHelper::MIB_TCP_STATE_LISTEN;
+
+    /// Windows does not pass a service's answer to a user control back to the caller: a 0.3.0
+    /// service ignores the idle stop and the call still succeeds. Only a service that started
+    /// stopping took it; one still running goes on to the connection check.
+    #[test]
+    fn only_a_service_that_starts_stopping_took_the_idle_stop() {
+        use IdleReply::*;
+        assert_eq!(idle_answer(Ok(ServiceState::StopPending)), Answer(IdleStop::Accepted));
+        assert_eq!(idle_answer(Ok(ServiceState::Stopped)), Answer(IdleStop::Accepted));
+        assert_eq!(idle_answer(Ok(ServiceState::Running)), Answer(IdleStop::Unsupported));
+        assert_eq!(idle_answer(Err(Some(ERROR_BUSY as i32))), Answer(IdleStop::Busy));
+        assert_eq!(idle_answer(Err(Some(ERROR_SERVICE_NOT_ACTIVE))), Answer(IdleStop::NotRunning));
+        assert_eq!(idle_answer(Err(Some(ERROR_INVALID_SERVICE_CONTROL))), Answer(IdleStop::Unsupported));
+        assert_eq!(idle_answer(Err(Some(ERROR_CALL_NOT_IMPLEMENTED))), Answer(IdleStop::Unsupported));
+        // It went pending between the status query and the control: look again.
+        assert_eq!(idle_answer(Err(Some(1061))), Again, "ERROR_SERVICE_CANNOT_ACCEPT_CTRL");
+        assert_eq!(idle_answer(Err(Some(5))), Failed, "access denied is an error, not an answer");
+        assert_eq!(idle_answer(Err(None)), Failed);
+    }
+
+    /// The elevated installer runs from a folder the user can write to: netsh is never looked
+    /// up there.
+    #[test]
+    fn netsh_runs_from_system32() {
+        let c = netsh();
+        let p = Path::new(c.get_program());
+        assert!(p.is_absolute() && p.ends_with(r"System32\netsh.exe") && p.is_file(), "{p:?}");
+    }
 
     #[test]
     fn splits_a_service_command_line() {
