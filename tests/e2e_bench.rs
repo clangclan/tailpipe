@@ -181,7 +181,7 @@ fn bench_against_an_old_server_is_unsupported() {
     let res = rx.recv_timeout(Duration::from_secs(10)).expect("the measurement hangs");
     let e = res.unwrap_err();
     assert_eq!(e.downcast_ref::<BenchError>(), Some(&BenchError::Unsupported("unknown operation 4".into())), "{e:#}");
-    assert!(format!("{e:#}").contains("0.4.0 or newer needed"), "{e:#}");
+    assert!(format!("{e:#}").contains("0.4.1 or newer needed"), "{e:#}");
     assert!(t.elapsed() < Duration::from_secs(5), "the refusal took {:?}", t.elapsed());
     assert!(done.recv_timeout(Duration::from_secs(5)).expect("the old server hangs"), "authenticated, then closed");
 }
