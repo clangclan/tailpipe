@@ -117,7 +117,8 @@ pub mod op {
     pub const PUSH: u8 = 1;
     /// Client receives files from the server.
     pub const PULL: u8 = 2;
-    /// Extension: one-level folder listing (MANIFEST_BATCH of direct children, then close).
+    /// Extension: one-level folder listing (MANIFEST_BATCH of direct children, then close;
+    /// with `client_flag::DIR_SIZES` the listed folders' DIR_SIZE messages come before the close).
     pub const LIST: u8 = 3;
     /// Extension (0.4.0): bandwidth measurement. `HELLO.path` is `"upload"` or `"download"`
     /// (seen from the client); data connections carry throwaway bytes, see `crate::bench`.

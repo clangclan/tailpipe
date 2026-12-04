@@ -90,6 +90,10 @@ pub struct DevConfig {
     /// Test hook: maximum entries in one folder listing (default [`crate::server::LIST_LIMIT`]).
     #[serde(skip)]
     pub list_limit: Option<usize>,
+    /// Test hook: walk listed folders for their sizes in the smallest slices (a few dozen
+    /// entries), pausing this long after each unfinished one, so a walk has progress steps.
+    #[serde(skip)]
+    pub dir_size_slow_ms: Option<u64>,
 }
 
 impl Default for Config {

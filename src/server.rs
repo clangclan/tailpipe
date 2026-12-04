@@ -11,7 +11,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::abort::{Abort, Slot};
@@ -74,6 +74,8 @@ struct Inner {
     pre_auth: Arc<Mutex<PreAuthCount>>,
     stopping: AtomicBool,
     conflict_timeout: Duration,
+    /// Folder-size walks running for LIST connections (see [`MAX_SIZE_WALKS`]).
+    walks: WalkSlots,
 }
 
 /// Unauthenticated connections: in all and per source address.
@@ -258,6 +260,7 @@ impl Server {
             pre_auth: Arc::new(Mutex::new(PreAuthCount::default())),
             stopping: AtomicBool::new(false),
             conflict_timeout: CONFLICT_TIMEOUT,
+            walks: WalkSlots::default(),
         });
         Ok(Server { inner, listeners })
     }
@@ -519,7 +522,8 @@ fn control_session(inner: &Inner, mut s: TcpStream, ip: IpAddr, pre: &mut PreAut
     }
     if hello.op == op::LIST {
         // A listing is a short request/response: no session slot, no data streams.
-        return send_listing(inner, s, &target, ip, &authed);
+        let sizes = hello.client_flags & client_flag::DIR_SIZES != 0;
+        return send_listing(inner, s, &target, ip, &authed, sizes);
     }
 
     // Reserve a session slot.
@@ -837,8 +841,48 @@ fn bench_stream(mut s: TcpStream, upload: bool, bytes: &AtomicU64) -> std::io::R
     }
 }
 
-/// Answer a LIST request: HELLO_ACK, the direct children in MANIFEST batches, close.
-fn send_listing(inner: &Inner, mut s: TcpStream, dir: &Path, ip: IpAddr, authed: &Authed) -> Result<()> {
+/// Most folder-size walks at once, across all LIST connections of the server.
+const MAX_SIZE_WALKS: usize = 2;
+/// How often a folder walk reports its totals so far.
+const SIZE_REPORT_EVERY: Duration = Duration::from_millis(250);
+/// Longest wait for a walk slot between two HEARTBEATs (they go out at least every second).
+const SIZE_SLOT_WAIT: Duration = Duration::from_millis(900);
+/// A client that stops reading folder sizes for this long is dropped.
+const SIZE_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The server-wide count of running folder-size walks.
+#[derive(Default)]
+struct WalkSlots {
+    busy: Mutex<usize>,
+    freed: Condvar,
+}
+
+impl WalkSlots {
+    /// One of the [`MAX_SIZE_WALKS`] slots, waiting up to `wait` for one to come free.
+    fn take(&self, wait: Duration) -> Option<WalkSlot<'_>> {
+        let busy = self.busy.lock().unwrap();
+        let (mut busy, _) = self.freed.wait_timeout_while(busy, wait, |b| *b >= MAX_SIZE_WALKS).unwrap();
+        if *busy >= MAX_SIZE_WALKS {
+            return None;
+        }
+        *busy += 1;
+        Some(WalkSlot(self))
+    }
+}
+
+/// A walk slot, given back on drop (so on every exit path).
+struct WalkSlot<'a>(&'a WalkSlots);
+
+impl Drop for WalkSlot<'_> {
+    fn drop(&mut self) {
+        *self.0.busy.lock().unwrap() -= 1;
+        self.0.freed.notify_one();
+    }
+}
+
+/// Answer a LIST request: HELLO_ACK, the direct children in MANIFEST batches, with `sizes`
+/// the size of each listed folder (`client_flag::DIR_SIZES`), close.
+fn send_listing(inner: &Inner, mut s: TcpStream, dir: &Path, ip: IpAddr, authed: &Authed, sizes: bool) -> Result<()> {
     let (entries, total) = match list_dir(dir, inner.cfg.dev.list_limit.unwrap_or(LIST_LIMIT)) {
         Ok(x) => x,
         Err(e) => return reject(&mut s, status::BAD_PATH, format!("cannot list `{}`: {e}", pathutil::display(dir))),
@@ -855,8 +899,63 @@ fn send_listing(inner: &Inner, mut s: TcpStream, dir: &Path, ip: IpAddr, authed:
         }
         write_msg(&mut s, &Msg::Manifest { seq: i as u32, is_final: last, entries: b.to_vec() })?;
     }
-    let _ = s.shutdown(std::net::Shutdown::Write);
     log::debug!("{ip}: listed {} ({} of {total} entries)", pathutil::display(dir), entries.len());
+    if sizes {
+        // A client that went away or stopped reading only ends this connection.
+        if let Err(e) = send_sizes(inner, &mut s, dir, &entries) {
+            log::debug!("{ip}: folder sizes of {} stopped: {e:#}", pathutil::display(dir));
+        }
+    }
+    let _ = s.shutdown(std::net::Shutdown::Write);
+    Ok(())
+}
+
+/// After a listing with `client_flag::DIR_SIZES`: walk each listed folder in turn (holding a
+/// [`WalkSlot`]) and send its totals in DIR_SIZE messages, every [`SIZE_REPORT_EVERY`] and
+/// once done. Returns early when the server stops; fails when a write fails.
+fn send_sizes(inner: &Inner, s: &mut TcpStream, dir: &Path, entries: &[FileEntry]) -> Result<()> {
+    s.set_write_timeout(Some(SIZE_WRITE_TIMEOUT))?;
+    let slow = inner.cfg.dev.dir_size_slow_ms.map(Duration::from_millis);
+    let stopping = || inner.stopping.load(Ordering::SeqCst);
+    let send = |s: &mut TcpStream, file_id: u32, d: crate::dirsize::DirSize| {
+        write_msg(s, &Msg::DirSize { file_id, bytes: d.bytes, files: d.files, done: d.done })
+    };
+    for e in entries.iter().filter(|e| e.is_dir()) {
+        let path = dir.join(&e.rel_path);
+        // Replaced by a link or junction since the listing: not followed, so empty.
+        let redirects = std::fs::symlink_metadata(&path)
+            .is_ok_and(|md| !matches!(crate::fsio::metadata_redirects(&path, &md), Ok(false)));
+        if redirects {
+            send(s, e.file_id, crate::dirsize::DirSize { done: true, ..Default::default() })?;
+            continue;
+        }
+        let _slot = match inner.walks.take(Duration::ZERO) {
+            Some(slot) => slot,
+            None => loop {
+                if stopping() {
+                    return Ok(());
+                }
+                write_msg(s, &Msg::Heartbeat(crate::control::now_ms()))?;
+                if let Some(slot) = inner.walks.take(SIZE_SLOT_WAIT) {
+                    break slot;
+                }
+            },
+        };
+        let mut walker = crate::dirsize::Walker::new(&path);
+        loop {
+            if stopping() {
+                return Ok(());
+            }
+            let size = walker.step(if slow.is_some() { Duration::ZERO } else { SIZE_REPORT_EVERY });
+            send(s, e.file_id, size)?;
+            if size.done {
+                break;
+            }
+            if let Some(pause) = slow {
+                std::thread::sleep(pause);
+            }
+        }
+    }
     Ok(())
 }
 
@@ -974,6 +1073,47 @@ mod tests {
         drop(stop);
         serving.join().unwrap().unwrap();
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn folder_sizes_take_no_session_slot_and_do_not_hold_an_update_back() {
+        let dir = std::env::temp_dir().join(format!("tailpipe-sizes-gate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("root");
+        for i in 0..400 {
+            let f = root.join(format!("big/s{}/f{i}.txt", i % 4));
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, b"x").unwrap();
+        }
+        let mut cfg = Config {
+            psk: "42".repeat(32),
+            port: 0,
+            server: crate::config::ServerConfig {
+                root: root.to_string_lossy().into_owned(),
+                bind: vec!["127.0.0.1".into()],
+                max_sessions: 1,
+                ..Default::default()
+            },
+            dev: crate::config::DevConfig { allow_loopback: true, dir_size_slow_ms: Some(500), ..Default::default() },
+            ..Default::default()
+        };
+        let server = Server::bind(cfg.clone(), Ui::Quiet).unwrap();
+        cfg.port = server.local_addrs()[0].port();
+        let gate = server.inner.active.clone();
+        let (stop, stopped) = crossbeam_channel::bounded(1);
+        let serving = std::thread::spawn(move || server.run(stopped));
+        let (_, mut sizes) = client::list_sized(&cfg, "127.0.0.1", "").unwrap();
+        match sizes.next_event() {
+            crate::dirsize::SizeEvent::Size(name, s) => assert!(name == "big" && !s.done, "{name} {s:?}"),
+            e => panic!("expected the first size of big, got {e:?}"),
+        }
+        // Mid-walk: the only session slot is free and the server counts as idle.
+        assert_eq!(gate.count(), 0);
+        assert!(gate.close_if_idle(), "a folder walk must not hold an update back");
+        drop(sizes);
+        drop(stop);
+        serving.join().unwrap().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

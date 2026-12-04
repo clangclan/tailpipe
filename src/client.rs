@@ -2,6 +2,7 @@
 //! data connections; `Op` decides which side sends the files.
 
 use anyhow::{Context, Result, bail, ensure};
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -13,7 +14,7 @@ use crate::config::{Config, MIN_POOL_SLABS};
 use crate::conflict::OnConflict;
 use crate::conns::{Dialer, RecvConns, SendConns};
 use crate::control::Control;
-use crate::dirsize::SizeEvent;
+use crate::dirsize::{DirSize, SizeEvent};
 use crate::manifest;
 use crate::net;
 use crate::pathutil;
@@ -394,13 +395,22 @@ pub struct Listing {
 
 /// List the direct children of `path` (below the server's shared folder; "" = the root).
 pub fn list(cfg: &Config, host: &str, path: &str) -> Result<Listing> {
+    Ok(list_on(cfg, host, path, 0)?.0)
+}
+
+/// How long [`SizeStream::next_event`] waits for the server before giving up.
+const SIZE_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// A LIST with `flags`: the listing, the connection (right after the final MANIFEST_BATCH)
+/// and the listed folders by FileID.
+fn list_on(cfg: &Config, host: &str, path: &str, flags: u32) -> Result<(Listing, TcpStream, HashMap<u32, String>)> {
     let t = &cfg.transfer;
     let hello = Hello {
         proto_ver: PROTO_VER,
         slab_size: t.slab_size_mib << 20,
         streams: t.data_streams,
         zstd_level: t.zstd_level,
-        client_flags: 0,
+        client_flags: flags,
         op: op::LIST,
         namespace: String::new(),
         path: path.to_string(),
@@ -408,6 +418,7 @@ pub fn list(cfg: &Config, host: &str, path: &str) -> Result<Listing> {
     let addr = peer_address(cfg, host)?;
     let (mut s, ack, _) = handshake(cfg, host, addr, hello, &Abort::new())?;
     let mut entries = Vec::new();
+    let mut folders = HashMap::new();
     let mut total = None;
     let mut messages = 0usize;
     loop {
@@ -426,6 +437,9 @@ pub fn list(cfg: &Config, host: &str, path: &str) -> Result<Listing> {
                     if bad {
                         log::warn!("ignored listing entry {:?} from {host}", e.rel_path);
                         continue;
+                    }
+                    if e.is_dir() {
+                        folders.insert(e.file_id, e.rel_path.clone());
                     }
                     entries.push(RemoteEntry {
                         is_dir: e.is_dir(),
@@ -448,28 +462,57 @@ pub fn list(cfg: &Config, host: &str, path: &str) -> Result<Listing> {
         }
     }
     let total = total.unwrap_or(entries.len() as u64).max(entries.len() as u64);
-    Ok(Listing { entries, total, server: ack.message })
+    Ok((Listing { entries, total, server: ack.message }, s, folders))
 }
 
 /// The sizes of the folders in a listing, sent by the server after [`list_sized`] on the same
-/// connection (0.4.0 servers; older ones send none).
+/// connection (0.4.1 servers; older ones send none). Dropping it closes the connection.
 pub struct SizeStream {
-    // Filled in with the connection and the listed folders' names (stub until implemented).
-    _private: (),
+    /// `None` once the stream has ended.
+    conn: Option<TcpStream>,
+    /// The listed folders by their MANIFEST FileID.
+    folders: HashMap<u32, String>,
+    host: String,
 }
 
 impl SizeStream {
     /// The next event; [`SizeEvent::End`] once the server has sent everything (at once from
-    /// servers before 0.4.0) or the connection broke.
+    /// servers before 0.4.1) or the connection broke.
     pub fn next_event(&mut self) -> SizeEvent {
-        SizeEvent::End
+        loop {
+            let Some(s) = self.conn.as_mut() else { return SizeEvent::End };
+            let problem = match read_msg(s) {
+                Ok(Msg::DirSize { file_id, bytes, files, done }) => match self.folders.get(&file_id) {
+                    Some(name) => return SizeEvent::Size(name.clone(), DirSize { bytes, files, done }),
+                    // A file or an id that was not listed: not ours to show.
+                    None => continue,
+                },
+                Ok(Msg::Heartbeat(_)) => return SizeEvent::Waiting,
+                Ok(m) => Some(format!("unexpected {} after the listing", m.type_name())),
+                Err(e) => match e.downcast_ref::<std::io::Error>().map(|e| e.kind()) {
+                    // The server closes the connection after the last folder.
+                    Some(std::io::ErrorKind::UnexpectedEof) => None,
+                    Some(std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => {
+                        Some(format!("nothing for {} s", SIZE_READ_TIMEOUT.as_secs()))
+                    }
+                    _ => Some(format!("{e:#}")),
+                },
+            };
+            if let Some(p) = problem {
+                log::warn!("folder sizes from {}: {p}", self.host);
+            }
+            self.conn = None;
+            return SizeEvent::End;
+        }
     }
 }
 
 /// [`list`], asking the server to go on with the size of each listed folder
 /// (`client_flag::DIR_SIZES`).
 pub fn list_sized(cfg: &Config, host: &str, path: &str) -> Result<(Listing, SizeStream)> {
-    Ok((list(cfg, host, path)?, SizeStream { _private: () }))
+    let (listing, s, folders) = list_on(cfg, host, path, client_flag::DIR_SIZES)?;
+    s.set_read_timeout(Some(SIZE_READ_TIMEOUT))?;
+    Ok((listing, SizeStream { conn: Some(s), folders, host: host.to_string() }))
 }
 
 #[cfg(test)]
