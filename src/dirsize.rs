@@ -141,7 +141,7 @@ impl BackgroundGuard {
             use windows_sys::Win32::System::Threading::{
                 GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN,
             };
-            SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN as i32) != 0
+            SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) != 0
         };
         #[cfg(not(windows))]
         let began = false;
@@ -158,7 +158,7 @@ impl Drop for BackgroundGuard {
                 use windows_sys::Win32::System::Threading::{
                     GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_END,
                 };
-                SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END as i32);
+                SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
             }
         }
         #[cfg(not(windows))]
@@ -362,8 +362,8 @@ mod tests {
         };
         // SAFETY: the current thread's pseudo handle is always valid.
         unsafe {
-            if SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN as i32) != 0 {
-                SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END as i32);
+            if SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) != 0 {
+                SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
                 return false;
             }
             GetLastError() == ERROR_THREAD_MODE_ALREADY_BACKGROUND

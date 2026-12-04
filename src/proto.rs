@@ -527,7 +527,8 @@ impl Msg {
                 msg::BENCH_REPORT
             }
             Msg::DirSize { file_id, bytes, files, done, partial } => {
-                let flags = (*done as u8) * dir_size_flag::DONE | (*partial as u8) * dir_size_flag::PARTIAL;
+                let flags =
+                    if *done { dir_size_flag::DONE } else { 0 } | if *partial { dir_size_flag::PARTIAL } else { 0 };
                 b.u32(*file_id).u64(*bytes).u64(*files).u8(flags);
                 msg::DIR_SIZE
             }
