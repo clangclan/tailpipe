@@ -128,11 +128,19 @@ impl std::fmt::Display for ServerUnverified {
 impl std::error::Error for ServerUnverified {}
 
 /// Connect, send HELLO, answer the challenge, check the server's proof and return the
-/// accepted HELLO_ACK. `ab` cancels the connect and the handshake at once.
-fn handshake(cfg: &Config, host: &str, hello: Hello, ab: &Abort) -> Result<(TcpStream, SocketAddr, HelloAck)> {
+/// accepted HELLO_ACK and how long the TCP connect took. `ab` cancels the connect and the
+/// handshake at once.
+fn handshake(
+    cfg: &Config,
+    host: &str,
+    hello: Hello,
+    ab: &Abort,
+) -> Result<(TcpStream, SocketAddr, HelloAck, Duration)> {
     let psk = cfg.psk_bytes()?;
     let addr: SocketAddr = net::resolve_peer(host, cfg.port, cfg.dev.allow_loopback)?;
+    let started = Instant::now();
     let mut s = net::connect_abortable(addr, cfg.transfer.socket_buf(), Duration::from_secs(10), ab)?;
+    let connect_time = started.elapsed();
     ab.register(Slot::Handshake, &s);
     let res = authenticate(&mut s, &psk, host, addr, hello);
     // From here on the socket is the control connection, which `Control` closes itself
@@ -140,7 +148,7 @@ fn handshake(cfg: &Config, host: &str, hello: Hello, ab: &Abort) -> Result<(TcpS
     ab.deregister(Slot::Handshake);
     check_cancelled(ab)?;
     let ack = res?;
-    Ok((s, addr, ack))
+    Ok((s, addr, ack, connect_time))
 }
 
 fn authenticate(s: &mut TcpStream, psk: &[u8], host: &str, addr: SocketAddr, hello: Hello) -> Result<HelloAck> {
@@ -175,6 +183,51 @@ fn authenticate(s: &mut TcpStream, psk: &[u8], host: &str, addr: SocketAddr, hel
     Ok(ack)
 }
 
+/// A session the server accepted: its control connection, a dialer for its data streams and
+/// the server's answer.
+pub(crate) struct Opened {
+    pub ctrl: Control,
+    pub dialer: Dialer,
+    pub ack: HelloAck,
+    pub addr: SocketAddr,
+    /// How long the TCP connect of the control connection took (a rough RTT).
+    pub connect_time: Duration,
+}
+
+/// Handshake (retrying a BUSY answer for `busy_retry`, counted from the first one), check the
+/// parameters the server chose and start the control channel. Shared by transfers and
+/// `crate::bench`.
+pub(crate) fn open(
+    cfg: &Config,
+    host: &str,
+    hello: Hello,
+    abort: &Abort,
+    busy_retry: Option<Duration>,
+) -> Result<Opened> {
+    let t = &cfg.transfer;
+    let mut first_busy: Option<Instant> = None;
+    let (s, addr, ack, connect_time) = loop {
+        match handshake(cfg, host, hello.clone(), abort) {
+            Err(e)
+                if e.downcast_ref::<Refused>().is_some_and(|r| r.status == status::BUSY)
+                    && busy_retry.is_some_and(|w| first_busy.get_or_insert_with(Instant::now).elapsed() < w) =>
+            {
+                abort.sleep(Duration::from_millis(300))?;
+            }
+            r => break r?,
+        }
+    };
+    if !(1 << 20..=16 << 20).contains(&ack.slab_size) || !(1..=8).contains(&ack.streams) {
+        bail!("server proposed invalid parameters (slab {}, streams {})", ack.slab_size, ack.streams);
+    }
+    s.set_read_timeout(None)?;
+    s.set_write_timeout(Some(crate::conns::DATA_WRITE_TIMEOUT))?;
+    check_cancelled(abort)?;
+    let ctrl = Control::spawn(s, abort.clone(), Duration::from_secs(t.heartbeat_timeout_s))?;
+    let dialer = Dialer { addr, session_id: ack.session_id, sockbuf: t.socket_buf(), abort: abort.clone() };
+    Ok(Opened { ctrl, dialer, ack, addr, connect_time })
+}
+
 fn connect(cfg: &Config, host: &str, operation: u8, remote: &str, opts: &Options, flags: u32) -> Result<Connected> {
     let abort = opts.abort.clone().unwrap_or_default();
     check_cancelled(&abort)?;
@@ -190,26 +243,7 @@ fn connect(cfg: &Config, host: &str, operation: u8, remote: &str, opts: &Options
         namespace: String::new(),
         path: remote.to_string(),
     };
-    let mut first_busy: Option<Instant> = None;
-    let (s, addr, ack) = loop {
-        match handshake(cfg, host, hello.clone(), &abort) {
-            Err(e)
-                if e.downcast_ref::<Refused>().is_some_and(|r| r.status == status::BUSY)
-                    && opts.busy_retry.is_some_and(|w| first_busy.get_or_insert_with(Instant::now).elapsed() < w) =>
-            {
-                abort.sleep(Duration::from_millis(300))?;
-            }
-            r => break r?,
-        }
-    };
-    if !(1 << 20..=16 << 20).contains(&ack.slab_size) || !(1..=8).contains(&ack.streams) {
-        bail!("server proposed invalid parameters (slab {}, streams {})", ack.slab_size, ack.streams);
-    }
-    s.set_read_timeout(None)?;
-    s.set_write_timeout(Some(crate::conns::DATA_WRITE_TIMEOUT))?;
-    check_cancelled(&abort)?;
-    let ctrl = Control::spawn(s, abort.clone(), Duration::from_secs(t.heartbeat_timeout_s))?;
-    let dialer = Dialer { addr, session_id: ack.session_id, sockbuf: t.socket_buf(), abort: abort.clone() };
+    let Opened { ctrl, dialer, ack, addr, .. } = open(cfg, host, hello, &abort, opts.busy_retry)?;
     let params = Params {
         slab: ack.slab_size as usize,
         streams: ack.streams,
@@ -299,7 +333,7 @@ pub fn list(cfg: &Config, host: &str, path: &str) -> Result<Listing> {
         namespace: String::new(),
         path: path.to_string(),
     };
-    let (mut s, addr, ack) = handshake(cfg, host, hello, &Abort::new())?;
+    let (mut s, addr, ack, _) = handshake(cfg, host, hello, &Abort::new())?;
     let mut entries = Vec::new();
     let mut total = None;
     let mut messages = 0usize;

@@ -7,10 +7,10 @@ use anyhow::{Context, Result, bail};
 use crossbeam_channel::{Receiver, Sender, select};
 use polling::{Event, Events, Poller};
 use std::collections::HashMap;
-use std::io::{ErrorKind, Read};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -24,7 +24,7 @@ use crate::manifest;
 use crate::net;
 use crate::pathutil::{self, join_rel, normalize_remote};
 use crate::proto::{
-    DATA_BIND_LEN, FileEntry, HelloAck, MANIFEST_BATCH_MAX, Msg, PROTO_VER, SESSION_FID, attr, client_flag,
+    DATA_BIND_LEN, FileEntry, Hello, HelloAck, MANIFEST_BATCH_MAX, Msg, PROTO_VER, SESSION_FID, attr, client_flag,
     decode_data_bind, file_status, msg, op, read_msg_pre_auth, status, write_msg,
 };
 use crate::receiver::{ReceiveDirectory, RecvConflicts};
@@ -420,6 +420,10 @@ fn control_session(inner: &Inner, mut s: TcpStream, ip: IpAddr, pre: &mut PreAut
     if !hello.namespace.is_empty() {
         return reject(&mut s, status::BAD_PATH, format!("unknown namespace `{}`", hello.namespace));
     }
+    if hello.op == op::BENCH {
+        // `path` names a direction, not a file: it never reaches the path checks below.
+        return bench_session(inner, s, ip, &hello, &authed);
+    }
     let (rel, trailing) = match normalize_remote(&hello.path) {
         Ok(x) => x,
         Err(e) => return reject(&mut s, status::BAD_PATH, format!("{e:#}")),
@@ -549,6 +553,178 @@ fn control_session(inner: &Inner, mut s: TcpStream, ip: IpAddr, pre: &mut PreAut
             Ok(())
         }
         Err(e) => Err(e.context(format!("[{label}] session failed"))),
+    }
+}
+
+/// Registry target of a BENCH session: relative, so it never overlaps a real (absolute) one.
+const BENCH_TARGET: &str = "<bench>";
+/// How often the server reports its byte count during a BENCH session.
+const BENCH_REPORT_EVERY: Duration = Duration::from_millis(250);
+/// Size of each read or write on a BENCH data connection.
+const BENCH_BUF: usize = 256 << 10;
+
+/// `op::BENCH` (design: auto-tune §3): throwaway bytes on the session's data connections for
+/// at most [`crate::bench::SERVER_LIMIT`]. Upload: read and discard. Download: write a random
+/// buffer over and over. Either way a `BENCH_REPORT` with the byte count goes out every 250 ms.
+fn bench_session(inner: &Inner, mut s: TcpStream, ip: IpAddr, hello: &Hello, authed: &Authed) -> Result<()> {
+    if !(inner.cfg.server.allow_push || inner.cfg.server.allow_pull) {
+        return reject(&mut s, status::DENIED, "transfers are disabled on this server".into());
+    }
+    let upload = match hello.path.as_str() {
+        "upload" => true,
+        "download" => false,
+        other => return reject(&mut s, status::BAD_PATH, format!("unknown measurement direction `{other}`")),
+    };
+    if inner.active.fetch_add(1, Ordering::SeqCst) >= inner.cfg.server.max_sessions {
+        inner.active.fetch_sub(1, Ordering::SeqCst);
+        return reject(&mut s, status::BUSY, format!("{} sessions already running", inner.cfg.server.max_sessions));
+    }
+    let mut guard = SlotGuard { inner, sid: None };
+    let slab = hello.slab_size.clamp(MIN_SLAB, MAX_SLAB);
+    let streams = hello.streams.clamp(1, 8);
+    let sid: [u8; 16] = auth::random_bytes();
+    let (inbox_tx, inbox_rx) = crossbeam_channel::unbounded();
+    let ab = Abort::new();
+    {
+        let mut sessions = inner.sessions.lock().unwrap();
+        if inner.stopping.load(Ordering::SeqCst) {
+            drop(sessions);
+            return reject(&mut s, status::BUSY, "the server is shutting down".into());
+        }
+        let target = PathBuf::from(BENCH_TARGET);
+        let e = Entry { peer: ip, inbox: inbox_tx, abort: ab.clone(), target, push: false, streams };
+        sessions.insert(sid, e);
+    }
+    guard.sid = Some(sid);
+    write_msg(&mut s, &Msg::HelloAck(authed.ok_ack(sid, slab, streams)))?;
+    s.set_read_timeout(None)?;
+    s.set_write_timeout(Some(DATA_WRITE_TIMEOUT))?;
+    let start = Instant::now();
+    let ctrl = Control::spawn(s, ab.clone(), Duration::from_secs(inner.cfg.transfer.heartbeat_timeout_s))?;
+    let bytes = AtomicU64::new(0);
+    let socks: Mutex<Vec<TcpStream>> = Mutex::new(Vec::new());
+    let ended = std::thread::scope(|sc| {
+        let (ab, bytes, socks) = (&ab, &bytes, &socks);
+        std::thread::Builder::new()
+            .name("bench-accept".into())
+            .spawn_scoped(sc, move || bench_accept(sc, inbox_rx, streams, upload, ab, bytes, socks))
+            .expect("spawn bench thread");
+        let ended = bench_reports(&ctrl, start, bytes);
+        // Stop every data connection now, also one whose registration a re-dial replaced.
+        ab.trigger(format!("measurement ended: {ended}"));
+        for c in socks.lock().unwrap().iter() {
+            net::shutdown_now(c);
+        }
+        ended
+    });
+    let secs = start.elapsed().as_secs_f64();
+    // Free the slot before the client sees the control connection close, so that its next
+    // session finds the slot free.
+    drop(guard);
+    ctrl.close(Duration::from_secs(1));
+    log::info!(
+        "[{ip} bench] {}, {streams} streams: {} in {secs:.1} s ({ended})",
+        if upload { "upload" } else { "download" },
+        crate::telemetry::fmt_bytes(bytes.load(Ordering::SeqCst)),
+    );
+    Ok(())
+}
+
+/// Send a report every [`BENCH_REPORT_EVERY`] until the client finishes, the session fails or
+/// the time limit passes. Returns why it ended.
+fn bench_reports(ctrl: &Control, start: Instant, bytes: &AtomicU64) -> String {
+    let limit = start + crate::bench::SERVER_LIMIT;
+    let mut next = start + BENCH_REPORT_EVERY;
+    loop {
+        let now = Instant::now();
+        if now >= limit {
+            return "time limit".into();
+        }
+        if now >= next {
+            let elapsed_ms = u32::try_from(start.elapsed().as_millis()).unwrap_or(u32::MAX);
+            let report = Msg::BenchReport { elapsed_ms, bytes: bytes.load(Ordering::SeqCst) };
+            if let Err(e) = ctrl.send(report) {
+                return format!("{e:#}");
+            }
+            next = (next + BENCH_REPORT_EVERY).max(now);
+            continue;
+        }
+        match ctrl.recv_timeout(next.min(limit) - now) {
+            Ok(None) => {}
+            Ok(Some(Msg::Finish(_))) => return "finished by the client".into(),
+            Ok(Some(Msg::FileResult { file_id: SESSION_FID, message, .. })) => {
+                return format!("the client failed: {message}");
+            }
+            Ok(Some(m)) => return format!("unexpected {} from the client", m.type_name()),
+            Err(e) => return format!("{e:#}"),
+        }
+    }
+}
+
+/// Start one worker per data connection as the client binds them (one per stream index).
+fn bench_accept<'s>(
+    sc: &'s std::thread::Scope<'s, '_>,
+    inbox: Receiver<(u8, TcpStream)>,
+    streams: u8,
+    upload: bool,
+    ab: &'s Abort,
+    bytes: &'s AtomicU64,
+    socks: &'s Mutex<Vec<TcpStream>>,
+) {
+    let mut bound = vec![false; streams as usize];
+    while let Ok(Some((idx, s))) = crate::abort::recv(&inbox, ab) {
+        {
+            let mut v = socks.lock().unwrap();
+            if let Ok(c) = s.try_clone() {
+                v.push(c);
+            }
+            // The session may have ended between the receive and the push above.
+            if ab.is_set() || bound[idx as usize] {
+                net::shutdown_now(&s);
+                continue;
+            }
+        }
+        bound[idx as usize] = true;
+        let spawned = std::thread::Builder::new().name(format!("bench-data-{idx}")).spawn_scoped(sc, move || {
+            if let Err(e) = bench_stream(s, upload, bytes)
+                && !ab.is_set()
+            {
+                ab.trigger(format!("data stream {idx}: {e}"));
+            }
+        });
+        if let Err(e) = spawned {
+            ab.trigger(format!("data stream {idx}: {e}"));
+        }
+    }
+}
+
+/// Upload: read and discard until the client closes. Download: write until the socket fails.
+fn bench_stream(mut s: TcpStream, upload: bool, bytes: &AtomicU64) -> std::io::Result<()> {
+    if upload {
+        let mut buf = vec![0u8; BENCH_BUF];
+        loop {
+            match s.read(&mut buf) {
+                Ok(0) => return Ok(()),
+                Ok(n) => {
+                    bytes.fetch_add(n as u64, Ordering::SeqCst);
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+    } else {
+        let mut buf = vec![0u8; BENCH_BUF];
+        getrandom::getrandom(&mut buf).map_err(|e| std::io::Error::other(e.to_string()))?;
+        loop {
+            match s.write(&buf) {
+                Ok(0) => return Err(ErrorKind::WriteZero.into()),
+                Ok(n) => {
+                    bytes.fetch_add(n as u64, Ordering::SeqCst);
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
     }
 }
 
