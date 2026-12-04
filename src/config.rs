@@ -36,6 +36,11 @@ pub struct ServerConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct TransferConfig {
+    /// Choose the session parameters from the measurement of the peer (`crate::tune`);
+    /// `false` = use the values below as they are (0.3.0 behaviour).
+    pub auto: bool,
+    /// Automatic mode: most memory one transfer's slab pool may use, MiB.
+    pub memory_budget_mib: u32,
     pub slab_size_mib: u32,
     pub data_streams: u8,
     pub socket_buf_mib: u32,
@@ -108,6 +113,8 @@ impl Default for ServerConfig {
 impl Default for TransferConfig {
     fn default() -> Self {
         TransferConfig {
+            auto: true,
+            memory_budget_mib: 256,
             slab_size_mib: 4,
             data_streams: 4,
             socket_buf_mib: 8,
@@ -129,6 +136,7 @@ impl Default for TransferConfig {
 
 impl TransferConfig {
     pub fn validate(&self) -> Result<()> {
+        ensure!((64..=4096).contains(&self.memory_budget_mib), "transfer.memory_budget_mib must be 64..=4096");
         ensure!((1..=16).contains(&self.slab_size_mib), "transfer.slab_size_mib must be 1..=16");
         ensure!((1..=8).contains(&self.data_streams), "transfer.data_streams must be 1..=8");
         ensure!((1..=64).contains(&self.socket_buf_mib), "transfer.socket_buf_mib must be 1..=64");
@@ -377,6 +385,10 @@ max_sessions = 2
 max_zstd_level = 9
 
 [transfer]
+# Pick block size, streams, buffers and zstd level from the last measurement of the peer
+# (`tailpipe-cli bench <HOST>` or the settings window). false = use the values below.
+auto = true
+memory_budget_mib = 256  # automatic mode: largest slab pool of one transfer
 slab_size_mib = 4        # solid-block size; consider 8 on fast links with spare RAM
 data_streams = 4         # parallel TCP streams; raise to 6-8 when RTT > 50 ms
 socket_buf_mib = 8       # SO_SNDBUF / SO_RCVBUF

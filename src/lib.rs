@@ -9,6 +9,7 @@ pub mod abort;
 #[cfg(windows)]
 pub mod acl;
 pub mod auth;
+pub mod bench;
 pub mod client;
 pub mod compress;
 pub mod config;
@@ -37,5 +38,7 @@ pub mod server;
 #[cfg(windows)]
 pub mod service;
 pub mod session;
+pub mod tcpinfo;
 pub mod telemetry;
+pub mod tune;
 pub mod update;

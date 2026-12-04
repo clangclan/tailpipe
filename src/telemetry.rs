@@ -3,8 +3,9 @@
 
 use crossbeam_channel::{Sender, select};
 use std::io::{IsTerminal, Write};
+use std::net::TcpStream;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -29,6 +30,119 @@ pub struct Stats {
     pub files_failed: AtomicU64,
     /// Folders that could not be listed or created (not counted in `files_failed`).
     pub dirs_failed: AtomicU64,
+    /// OS TCP counters per data stream (index = stream number), see [`TcpTracker`].
+    pub net: [NetSlot; MAX_STREAMS],
+    /// Whether any data stream has reported OS TCP counters.
+    pub net_known: AtomicBool,
+    /// Session parameters for display: data streams, slab bytes, current zstd level
+    /// (0 = not compressing here, e.g. the receiving side).
+    pub streams: AtomicU64,
+    pub slab: AtomicU64,
+    pub zstd_level: AtomicU64,
+}
+
+/// Data streams per session (HELLO allows 1..=8).
+pub const MAX_STREAMS: usize = 8;
+/// How often a data stream asks the OS for its TCP counters.
+pub const SAMPLE_EVERY: Duration = Duration::from_millis(250);
+
+/// OS TCP counters of one data stream, cumulative across reconnects.
+#[derive(Debug, Default)]
+pub struct NetSlot {
+    pub bytes_out: AtomicU64,
+    pub bytes_in: AtomicU64,
+    pub retrans: AtomicU64,
+    /// Last smoothed RTT in microseconds (0 = unknown).
+    pub rtt_us: AtomicU64,
+    /// Smallest RTT seen in microseconds (0 = unknown).
+    pub min_rtt_us: AtomicU64,
+}
+
+/// Keeps one data stream's [`NetSlot`] current. The thread that owns the socket calls
+/// [`TcpTracker::sample`] after its socket I/O (the OS is asked at most every
+/// [`SAMPLE_EVERY`] unless forced) and [`TcpTracker::reconnected`] when the socket is replaced.
+pub struct TcpTracker {
+    base: crate::tcpinfo::TcpInfo,
+    last: crate::tcpinfo::TcpInfo,
+    next: Instant,
+}
+
+impl Default for TcpTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TcpTracker {
+    pub fn new() -> Self {
+        TcpTracker { base: Default::default(), last: Default::default(), next: Instant::now() }
+    }
+
+    pub fn sample(&mut self, s: &TcpStream, stats: &Stats, idx: u8, force: bool) {
+        let now = Instant::now();
+        if !force && now < self.next {
+            return;
+        }
+        self.next = now + SAMPLE_EVERY;
+        let Some(i) = crate::tcpinfo::query(s) else { return };
+        self.last = i;
+        let slot = &stats.net[idx as usize % MAX_STREAMS];
+        slot.bytes_out.store(self.base.bytes_out + i.bytes_out, Relaxed);
+        slot.bytes_in.store(self.base.bytes_in + i.bytes_in, Relaxed);
+        slot.retrans.store(self.base.bytes_retrans + i.bytes_retrans, Relaxed);
+        slot.rtt_us.store(i.rtt_us as u64, Relaxed);
+        let min = if i.min_rtt_us > 0 { i.min_rtt_us } else { i.rtt_us } as u64;
+        if min > 0 {
+            let cur = slot.min_rtt_us.load(Relaxed);
+            if cur == 0 || min < cur {
+                slot.min_rtt_us.store(min, Relaxed);
+            }
+        }
+        stats.net_known.store(true, Relaxed);
+    }
+
+    /// The socket was replaced: keep what the old one counted.
+    pub fn reconnected(&mut self) {
+        self.base.bytes_out += self.last.bytes_out;
+        self.base.bytes_in += self.last.bytes_in;
+        self.base.bytes_retrans += self.last.bytes_retrans;
+        self.last = Default::default();
+        self.next = Instant::now();
+    }
+}
+
+/// A consistent-enough copy of a session's counters (each field read once).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Snapshot {
+    pub data_bytes: u64,
+    pub total_data_bytes: u64,
+    pub raw_bytes: u64,
+    pub payload_bytes: u64,
+    pub wire_bytes: u64,
+    pub retransmits: u64,
+    pub files_done: u64,
+    pub files_total: u64,
+    pub net_known: bool,
+    pub tcp_out: u64,
+    pub tcp_in: u64,
+    pub tcp_retrans: u64,
+    /// Mean smoothed RTT of the streams that reported one (µs); 0 = unknown.
+    pub rtt_us: u64,
+    pub streams: u64,
+    pub slab: u64,
+    pub zstd_level: u64,
+}
+
+impl Snapshot {
+    /// Bytes this side moved over the network: the OS TCP counter for the direction when
+    /// known (`sending`: bytes out, else bytes in), otherwise the application's `wire_bytes`.
+    pub fn net_bytes(&self, sending: bool) -> u64 {
+        match (self.net_known, sending) {
+            (true, true) => self.tcp_out,
+            (true, false) => self.tcp_in,
+            (false, _) => self.wire_bytes,
+        }
+    }
 }
 
 impl Stats {
@@ -42,6 +156,38 @@ impl Stats {
     pub fn comp_ratio(&self) -> f64 {
         let raw = Self::get(&self.raw_bytes) as f64;
         if raw == 0.0 { 0.0 } else { (1.0 - Self::get(&self.payload_bytes) as f64 / raw).max(0.0) * 100.0 }
+    }
+    pub fn snapshot(&self) -> Snapshot {
+        let g = Self::get;
+        let (mut out, mut inn, mut re, mut rtt, mut n) = (0, 0, 0, 0, 0);
+        for slot in &self.net {
+            out += g(&slot.bytes_out);
+            inn += g(&slot.bytes_in);
+            re += g(&slot.retrans);
+            let r = g(&slot.rtt_us);
+            if r > 0 {
+                rtt += r;
+                n += 1;
+            }
+        }
+        Snapshot {
+            data_bytes: g(&self.data_bytes),
+            total_data_bytes: g(&self.total_data_bytes),
+            raw_bytes: g(&self.raw_bytes),
+            payload_bytes: g(&self.payload_bytes),
+            wire_bytes: g(&self.wire_bytes),
+            retransmits: g(&self.retransmits),
+            files_done: g(&self.files_done),
+            files_total: g(&self.files_total),
+            net_known: self.net_known.load(Relaxed),
+            tcp_out: out,
+            tcp_in: inn,
+            tcp_retrans: re,
+            rtt_us: if n > 0 { rtt / n } else { 0 },
+            streams: g(&self.streams),
+            slab: g(&self.slab),
+            zstd_level: g(&self.zstd_level),
+        }
     }
     pub fn bypass_ratio(&self) -> f64 {
         let b = Self::get(&self.blocks) as f64;

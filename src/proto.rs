@@ -50,6 +50,8 @@ pub mod msg {
     pub const RESOLVE: u8 = 0x0D;
     /// Receiver -> sender (PULL): the client is waiting for a user decision before sending DIFF.
     pub const CONFLICT_PENDING: u8 = 0x0E;
+    /// Server -> client during `op::BENCH`: `ElapsedMs(4B)` `Bytes(8B)`, every 250 ms.
+    pub const BENCH_REPORT: u8 = 0x0F;
 }
 
 /// Control frame header flags.
@@ -92,6 +94,9 @@ pub mod action {
 pub mod client_flag {
     /// Mark would-be overwrites as `action::CONFLICT` and ask before applying the diff.
     pub const ASK_CONFLICTS: u32 = 0x1;
+    /// The sender may move its zstd level between 1 and its own cap, starting at
+    /// `HELLO.zstd_level` (0.4.0). Older servers ignore the bit and keep the level fixed.
+    pub const ADAPTIVE_ZSTD: u32 = 0x2;
 }
 
 pub mod attr {
@@ -107,6 +112,9 @@ pub mod op {
     pub const PULL: u8 = 2;
     /// Extension: one-level folder listing (MANIFEST_BATCH of direct children, then close).
     pub const LIST: u8 = 3;
+    /// Extension (0.4.0): bandwidth measurement. `HELLO.path` is `"upload"` or `"download"`
+    /// (seen from the client); data connections carry throwaway bytes, see `crate::bench`.
+    pub const BENCH: u8 = 4;
 }
 
 /// HELLO_ACK status codes.
