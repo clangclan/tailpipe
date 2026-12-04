@@ -43,9 +43,19 @@ pub fn count(n: u64) -> String {
     out
 }
 
-/// A folder's size: `3.1 MB` once walked, `3.1 MB…` while the walk goes on.
+/// A folder's size: `3.1 MB`, also while the walk goes on (a spinner is drawn beside a growing
+/// total), and `≥ 3.1 MB` for a finished lower bound (some folders could not be read).
 pub fn dir_size(s: &crate::dirsize::DirSize) -> String {
-    if s.done { size(s.bytes) } else { format!("{}…", size(s.bytes)) }
+    if s.done && s.partial { format!("≥ {}", size(s.bytes)) } else { size(s.bytes) }
+}
+
+/// What not counting every folder means, for the hover text.
+pub const PARTIAL_NOTE: &str = "읽을 수 없는 폴더가 있어 일부만 셌습니다";
+
+/// The hover text of a folder size: the file count, and the note when it is a lower bound.
+pub fn dir_size_tip(s: &crate::dirsize::DirSize) -> String {
+    let files = format!("파일 {}개", count(s.files));
+    if s.partial { format!("{files}\n{PARTIAL_NOTE}") } else { files }
 }
 
 /// `910 MB/s`
@@ -173,7 +183,21 @@ mod tests {
         assert_eq!(count(1_000), "1,000");
         assert_eq!(count(1_234_567), "1,234,567");
         assert_eq!(dir_size(&DirSize { bytes: 12_698, files: 3, done: true, partial: false }), "12.4 KB");
-        assert_eq!(dir_size(&DirSize { bytes: 12_698, files: 3, done: false, partial: false }), "12.4 KB…");
+        // A growing total is the number alone (the spinner beside it says it grows), never the
+        // "…" of a cut-off name; a lower bound says so.
+        assert_eq!(dir_size(&DirSize { bytes: 12_698, files: 3, done: false, partial: false }), "12.4 KB");
+        assert_eq!(dir_size(&DirSize { bytes: 12_698, files: 3, done: true, partial: true }), "≥ 12.4 KB");
+        assert!(!dir_size(&DirSize { bytes: 1 << 30, files: 3, done: false, partial: true }).contains('…'));
+    }
+
+    #[test]
+    fn folder_size_tips_count_files_and_say_when_partial() {
+        use crate::dirsize::DirSize;
+        assert_eq!(dir_size_tip(&DirSize { bytes: 1, files: 1_234, done: true, partial: false }), "파일 1,234개");
+        assert_eq!(
+            dir_size_tip(&DirSize { bytes: 1, files: 7, done: true, partial: true }),
+            "파일 7개\n읽을 수 없는 폴더가 있어 일부만 셌습니다"
+        );
     }
 
     #[test]

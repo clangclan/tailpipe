@@ -443,8 +443,26 @@ impl App {
         self.remote_inflight = 0;
     }
 
-    /// Send the listings asked for during the frame.
+    /// Send the listings asked for during the frame, after stopping the walks of folders that
+    /// were collapsed. One batch: trees asking for the same folder now share one walk.
     pub(super) fn flush(&mut self) {
+        for (node, generation) in self.local.take_stopped() {
+            self.local_loader.stop(LOCAL_TREE, node, generation);
+        }
+        self.pending.extend(self.local.take_loads().into_iter().map(|q| (LOCAL_TREE, q)));
+        if let Some(r) = self.remote.as_mut() {
+            for (t, key) in [(&mut r.tree, r.tree_key), (&mut r.folders, r.folders_key)] {
+                for (node, generation) in t.take_stopped() {
+                    self.remote_loader.stop(key, node, generation);
+                }
+                self.pending.extend(t.take_loads().into_iter().map(|q| (key, q)));
+            }
+        }
+        if self.pending.is_empty() {
+            return;
+        }
+        self.local_loader.begin_batch();
+        self.remote_loader.begin_batch();
         for (k, r) in std::mem::take(&mut self.pending) {
             self.request(k, r);
         }
@@ -540,7 +558,7 @@ impl App {
         }
         if r.table.path == path {
             let p = path.to_string();
-            self.browse(&p);
+            self.open_table(&p, true);
         }
     }
 
@@ -637,10 +655,17 @@ impl App {
 
     /// Open the peer folder `path` in the explorer's table.
     pub fn browse(&mut self, path: &str) {
+        self.open_table(path, false);
+    }
+
+    /// Open the peer folder `path` in the table; `fresh` reads it again rather than taking in a
+    /// walk of it that is still going (after a transfer, the refresh button).
+    pub(super) fn open_table(&mut self, path: &str, fresh: bool) {
         let Some(r) = self.remote.as_mut() else { return };
         self.next_gen += 1;
         r.table.open(path, self.next_gen);
-        self.pending.push((r.table_key, LoadReq { node: 0, generation: self.next_gen, path: path.to_string() }));
+        let req = LoadReq { node: 0, generation: self.next_gen, path: path.to_string(), fresh };
+        self.pending.push((r.table_key, req));
         match r.folders.find(path) {
             Some(id) => r.folders.select(id, Mods::default()),
             None => r.folders.clear_selection(),
@@ -762,6 +787,12 @@ impl App {
 
     /// Open the peer folder `path` in both peer trees (it must be visible) and wait.
     pub fn open_remote(&mut self, path: &str) {
+        self.open_remote_nowait(path);
+        self.settle();
+    }
+
+    /// Open the peer folder `path` in both peer trees (it must be visible); its listing arrives later.
+    pub fn open_remote_nowait(&mut self, path: &str) {
         if let Some(r) = self.remote.as_mut() {
             let Remote { tree, folders, tree_key, folders_key, .. } = r;
             for (t, key) in [(tree, *tree_key), (folders, *folders_key)] {
@@ -772,7 +803,7 @@ impl App {
                 }
             }
         }
-        self.settle();
+        self.flush();
     }
 
     /// Wait (up to 5 s) until every requested listing, and the folder sizes that follow it,
@@ -1445,6 +1476,117 @@ pub fn plan_jobs(dir: Direction, items: &[NodePath], dest: &str, peer: &Peer) ->
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    use crate::gui::source::{Dir, DirSize, Entry, Listed, SizeEvent, SizeFeed};
+    use crate::gui::tree::{Load, Shown};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Every folder holds `A/`, `B/` and a file; their sizes grow forever. Counts the listings
+    /// of each path and the walks that were stopped.
+    #[derive(Default)]
+    struct Walking {
+        lists: Mutex<HashMap<String, usize>>,
+        stopped: Arc<AtomicUsize>,
+    }
+    impl Walking {
+        fn lists(&self, path: &str) -> usize {
+            self.lists.lock().unwrap().get(path).copied().unwrap_or(0)
+        }
+    }
+    struct Forever(Arc<AtomicUsize>, u64);
+    impl SizeFeed for Forever {
+        fn next(&mut self) -> SizeEvent {
+            std::thread::sleep(Duration::from_millis(20));
+            self.1 += 1;
+            SizeEvent::Size("A".into(), DirSize { bytes: self.1, files: 1, done: false, partial: false })
+        }
+    }
+    impl Drop for Forever {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    impl Source for Walking {
+        fn list(&self, _path: &str) -> anyhow::Result<Dir> {
+            let e = |name: &str, is_dir| Entry { name: name.into(), is_dir, size: 5, mtime_ns: 0 };
+            Ok(Dir { entries: vec![e("A", true), e("B", true), e("f", false)], total: 3 })
+        }
+        fn label(&self) -> String {
+            "walking".into()
+        }
+        fn list_sized(&self, path: &str) -> anyhow::Result<Listed> {
+            *self.lists.lock().unwrap().entry(path.to_string()).or_default() += 1;
+            Ok(Listed { dir: self.list(path)?, sizes: Some(Box::new(Forever(self.stopped.clone(), 0))) })
+        }
+    }
+
+    fn walking_app(ctx: &egui::Context, local: Arc<Walking>, share: Arc<Walking>) -> App {
+        let root = RootSpec { label: "X".into(), path: "X".into(), icon: NodeIcon::Drive, style: PathStyle::Windows };
+        let parts = Parts {
+            cfg: Config::default(),
+            config_path: PathBuf::from("tailpipe.toml"),
+            local,
+            roots: vec![root],
+            remote: Arc::new(move |_: &Peer, _: &Config| share.clone() as Arc<dyn Source>),
+            fetch_devices: false,
+            mode: Mode::Portable,
+            service: || SvcState::Missing,
+        };
+        App::with_parts(ctx, parts)
+    }
+
+    /// Poll `app` (as frames do) until `done`, for up to 5 s.
+    fn poll_until(app: &mut App, mut done: impl FnMut(&mut App) -> bool) -> bool {
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs(5) {
+            app.poll();
+            if done(app) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        false
+    }
+
+    #[test]
+    fn connecting_walks_the_share_once_for_every_view() {
+        let ctx = egui::Context::default();
+        let share = Arc::new(Walking::default());
+        let mut app = walking_app(&ctx, Arc::default(), share.clone());
+        app.select_device("100.64.0.9");
+        let listed = poll_until(&mut app, |a| {
+            let r = a.remote.as_ref().unwrap();
+            let loaded = |t: &TreeModel| t.node(t.roots()[0]).load == Load::Loaded;
+            loaded(&r.tree) && loaded(&r.folders) && r.table.load == Load::Loaded
+        });
+        assert!(listed, "the tree, the folder pane and the table all have the share");
+        assert_eq!(share.lists(""), 1, "one listing and one walk of the share");
+        let r = app.remote.as_ref().unwrap();
+        let a = r.tree.find("A").unwrap();
+        assert!(matches!(r.tree.shown_size(a), Some(Shown::Dir(_)) | Some(Shown::Pending)));
+    }
+
+    #[test]
+    fn collapsing_a_folder_stops_its_walk_and_opening_it_walks_again() {
+        let ctx = egui::Context::default();
+        let local = Arc::new(Walking::default());
+        let mut app = walking_app(&ctx, local.clone(), Arc::default());
+        app.open_local_nowait("X");
+        let a_sized = |app: &mut App| {
+            let t = app.local_tree();
+            t.find(r"X\A").is_some_and(|a| matches!(t.shown_size(a), Some(Shown::Dir(_))))
+        };
+        assert!(poll_until(&mut app, a_sized), "X's folders are walked");
+        app.open_local_nowait(r"X\A");
+        assert!(poll_until(&mut app, |a| a.local_tree().find(r"X\A\A").is_some()), "X\\A is listed");
+        let root = app.local_tree().roots()[0];
+        assert_eq!(app.local_tree().toggle(root), None);
+        assert!(poll_until(&mut app, |_| local.stopped.load(Ordering::SeqCst) == 2), "both walks stop");
+        app.open_local_nowait("X");
+        assert!(poll_until(&mut app, |_| local.lists(r"X\A") == 2), "the open folder below is walked again");
+        assert_eq!(local.lists("X"), 2);
+    }
 
     fn np(path: &str, is_dir: bool) -> NodePath {
         NodePath { path: path.into(), name: path.rsplit(['\\', '/']).next().unwrap_or("").into(), is_dir }

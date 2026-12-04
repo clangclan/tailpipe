@@ -17,7 +17,7 @@ use tailpipe::gui::queue::{ConflictAsk, Direction, JobSpec, JobState, JobView};
 use tailpipe::gui::settings::{Mode, SvcState};
 use tailpipe::gui::setup::{Prefill, Startup};
 use tailpipe::gui::source::{Dir, DirSize, Entry, Listed, SizeEvent, SizeFeed, Source};
-use tailpipe::gui::tree::{NodeIcon, PathStyle, RootSpec};
+use tailpipe::gui::tree::{NodeIcon, PathStyle, RootSpec, Shown};
 use tailpipe::install::{Installed, Share};
 use tailpipe::session::Summary;
 
@@ -166,6 +166,10 @@ fn device(name: &str, ip: &str, os: &str, online: bool, is_self: bool) -> Device
 }
 
 fn app(ctx: &egui::Context, edit: impl FnOnce(&mut Config)) -> App {
+    app_with_share(ctx, edit, Arc::new(FakeShare))
+}
+
+fn app_with_share(ctx: &egui::Context, edit: impl FnOnce(&mut Config), share: Arc<dyn Source>) -> App {
     let mut cfg = Config { psk: "3f9a".repeat(16), ..Default::default() };
     cfg.server.root = r"D:\NAS".into();
     edit(&mut cfg);
@@ -174,7 +178,7 @@ fn app(ctx: &egui::Context, edit: impl FnOnce(&mut Config)) -> App {
         config_path: PathBuf::from(r"C:\ProgramData\Tailpipe\tailpipe.toml"),
         local: Arc::new(FakeDisk),
         roots: roots(),
-        remote: Arc::new(|_: &Peer, _: &Config| Arc::new(FakeShare) as Arc<dyn Source>),
+        remote: Arc::new(move |_: &Peer, _: &Config| share.clone()),
         fetch_devices: false,
         mode: Mode::Installed,
         service: || SvcState::Running,
@@ -260,6 +264,105 @@ fn snap_explorer() {
         a.table().unwrap().click(3, Default::default());
     });
     h.snapshot("explorer");
+}
+
+/// Sends its sizes, then keeps walking without news: a walk caught half way.
+struct Hanging(std::collections::VecDeque<(String, DirSize)>);
+
+impl SizeFeed for Hanging {
+    fn next(&mut self) -> SizeEvent {
+        match self.0.pop_front() {
+            Some((name, size)) => SizeEvent::Size(name, size),
+            None => {
+                std::thread::sleep(Duration::from_millis(20));
+                SizeEvent::Waiting
+            }
+        }
+    }
+}
+
+/// The peer's share while its folders are still being walked: some totals final, some growing,
+/// one a lower bound (a folder could not be read), one not started.
+struct WalkingShare;
+
+impl Source for WalkingShare {
+    fn list(&self, path: &str) -> anyhow::Result<Dir> {
+        FakeShare.list(path)
+    }
+    fn label(&self) -> String {
+        "HOME-NAS".into()
+    }
+    fn list_sized(&self, path: &str) -> anyhow::Result<Listed> {
+        let dir = self.list(path)?;
+        let size = |bytes, files, done, partial| DirSize { bytes, files, done, partial };
+        let sizes = match path {
+            "" => vec![
+                ("backup", size(48_131_672_146, 1_509, true, false)),
+                ("공유 문서", size(220_381_004, 57, true, true)),
+                ("영상", size(1_256_277_934, 40, false, false)),
+            ],
+            // 2025 has not started.
+            "backup" => vec![("2026", size(29_728_402_432, 224, true, false))],
+            "backup/2026" => vec![
+                ("사진", size(734_003_200, 212, true, false)),
+                ("영상 편집본", size(1_256_277_934, 3, false, false)),
+            ],
+            _ => vec![],
+        };
+        let sizes = sizes.into_iter().map(|(n, s)| (n.to_string(), s)).collect();
+        Ok(Listed { dir, sizes: Some(Box::new(Hanging(sizes))) })
+    }
+}
+
+/// Poll `a` (as frames do) until `done`, for up to 10 s.
+fn wait_for(a: &mut App, what: &str, done: impl Fn(&mut App) -> bool) {
+    let t = std::time::Instant::now();
+    while !done(a) {
+        assert!(t.elapsed() < Duration::from_secs(10), "waited too long for {what}");
+        a.poll();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// True once the peer folder `path` shows a size.
+fn sized_on_screen(a: &mut App, path: &str) -> bool {
+    let t = a.remote_tree().unwrap();
+    t.find(path).is_some_and(|id| matches!(t.shown_size(id), Some(Shown::Dir(_))))
+}
+
+/// Folder sizes while the walks go on: a growing total is its number with a spinner, a folder
+/// not started a spinner alone, a lower bound `≥`; the root has a figure for every folder.
+fn sizes_in_progress(theme: egui::Theme, size: [f32; 2]) -> Harness<'static, App> {
+    tailpipe::gui::fmt::set_time_zone(Some(9 * 3600));
+    let mut h = Harness::builder()
+        .with_size(size)
+        .with_theme(theme)
+        .wgpu()
+        .build_eframe(|cc| app_with_share(&cc.egui_ctx, |_| {}, Arc::new(WalkingShare)));
+    let a = h.state_mut();
+    a.open_local(r"C:\Users\me\Desktop");
+    a.select_device("HOME-NAS");
+    wait_for(a, "the share", |a| sized_on_screen(a, "영상"));
+    a.open_remote_nowait("backup");
+    wait_for(a, "backup", |a| sized_on_screen(a, "backup/2026"));
+    a.open_remote_nowait("backup/2026");
+    wait_for(a, "backup/2026", |a| sized_on_screen(a, "backup/2026/영상 편집본"));
+    let t = a.remote_tree().unwrap();
+    let pick = t.find("backup/2026").unwrap();
+    t.select(pick, Default::default());
+    // A spinner keeps asking for frames, so `run` would never settle.
+    h.run_steps(4);
+    h
+}
+
+#[test]
+fn snap_sizes_in_progress() {
+    sizes_in_progress(egui::Theme::Light, SIZE).snapshot("sizes_in_progress");
+}
+
+#[test]
+fn snap_dark_sizes_in_progress_narrow() {
+    sizes_in_progress(egui::Theme::Dark, [860.0, 640.0]).snapshot("dark_sizes_in_progress_narrow");
 }
 
 fn spec(dir: Direction, local: &str, remote: &str) -> JobSpec {
