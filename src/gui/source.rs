@@ -293,8 +293,8 @@ mod tests {
         assert_eq!(
             finished,
             [
-                &SizeEvent::Size("a 빈 폴더".into(), DirSize { bytes: 0, files: 0, done: true }),
-                &SizeEvent::Size("b".into(), DirSize { bytes: 1024, files: 2, done: true }),
+                &SizeEvent::Size("a 빈 폴더".into(), DirSize { bytes: 0, files: 0, done: true, partial: false }),
+                &SizeEvent::Size("b".into(), DirSize { bytes: 1024, files: 2, done: true, partial: false }),
             ]
         );
         assert!(!events.contains(&SizeEvent::Waiting));

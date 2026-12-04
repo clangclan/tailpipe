@@ -17,6 +17,8 @@ pub struct DirSize {
     pub files: u64,
     /// True once the whole tree has been walked; before that the totals only grow.
     pub done: bool,
+    /// Some folders below could not be read, so the totals are a lower bound.
+    pub partial: bool,
 }
 
 /// One step of a stream of folder sizes (a listing's subfolders, one after another).
@@ -122,8 +124,8 @@ mod tests {
         std::fs::write(d.join("top.bin"), vec![0u8; 1000]).unwrap();
         std::fs::write(d.join("a/one.txt"), b"12345").unwrap();
         std::fs::write(d.join("a/b/c/deep.txt"), vec![1u8; 70_000]).unwrap();
-        assert_eq!(total(&d), DirSize { bytes: 71_005, files: 3, done: true });
-        assert_eq!(total(&d.join("빈 폴더")), DirSize { bytes: 0, files: 0, done: true });
+        assert_eq!(total(&d), DirSize { bytes: 71_005, files: 3, done: true, partial: false });
+        assert_eq!(total(&d.join("빈 폴더")), DirSize { bytes: 0, files: 0, done: true, partial: false });
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -148,7 +150,7 @@ mod tests {
             }
         }
         assert!(steps > 1, "a zero budget still stops after a slice");
-        assert_eq!(last, DirSize { bytes: (0..300u64).sum(), files: 300, done: true });
+        assert_eq!(last, DirSize { bytes: (0..300u64).sum(), files: 300, done: true, partial: false });
         assert_eq!(w.step(Duration::ZERO), last, "a finished walker stays finished");
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -156,7 +158,7 @@ mod tests {
     #[test]
     fn missing_folder_is_empty_and_done() {
         let d = tmp("missing");
-        assert_eq!(total(&d.join("없음")), DirSize { bytes: 0, files: 0, done: true });
+        assert_eq!(total(&d.join("없음")), DirSize { bytes: 0, files: 0, done: true, partial: false });
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -165,7 +167,7 @@ mod tests {
         let d = tmp("temp");
         std::fs::write(d.join("real.txt"), b"abc").unwrap();
         std::fs::write(d.join(".0123456789abcdef0123456789abcdef.tsft.part"), vec![0u8; 5000]).unwrap();
-        assert_eq!(total(&d), DirSize { bytes: 3, files: 1, done: true });
+        assert_eq!(total(&d), DirSize { bytes: 3, files: 1, done: true, partial: false });
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -187,7 +189,7 @@ mod tests {
             .status
             .success();
         assert!(ok, "mklink /J");
-        assert_eq!(total(&d), DirSize { bytes: 2, files: 1, done: true });
+        assert_eq!(total(&d), DirSize { bytes: 2, files: 1, done: true, partial: false });
         let _ = std::fs::remove_dir_all(&d);
         let _ = std::fs::remove_dir_all(&outside);
     }

@@ -271,7 +271,10 @@ mod tests {
         fn next(&mut self) -> SizeEvent {
             std::thread::sleep(self.delay);
             self.bytes += 1;
-            SizeEvent::Size("endless-child".into(), DirSize { bytes: self.bytes, files: 1, done: false })
+            SizeEvent::Size(
+                "endless-child".into(),
+                DirSize { bytes: self.bytes, files: 1, done: false, partial: false },
+            )
         }
     }
     impl Drop for Endless {
@@ -288,7 +291,7 @@ mod tests {
                 return SizeEvent::End;
             }
             let (name, bytes) = self.0.remove(0);
-            SizeEvent::Size(name, DirSize { bytes, files: 2, done: true })
+            SizeEvent::Size(name, DirSize { bytes, files: 2, done: true, partial: false })
         }
     }
 
@@ -406,7 +409,7 @@ mod tests {
         let got = wait_idle(&loader);
         let sized: Vec<&Event> = got.iter().filter(|l| l.key.node == 4).map(|l| &l.event).collect();
         assert!(matches!(sized[0], Event::Listed { result: Ok(_), sized: true }), "{sized:?}");
-        let done = |b| DirSize { bytes: b, files: 2, done: true };
+        let done = |b| DirSize { bytes: b, files: 2, done: true, partial: false };
         assert_eq!(
             &sized[1..],
             [

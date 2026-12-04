@@ -476,7 +476,7 @@ impl TreeModel {
         if !listed || n.truncated.is_some() {
             return None;
         }
-        let mut total = DirSize { bytes: 0, files: 0, done: true };
+        let mut total = DirSize { bytes: 0, files: 0, done: true, partial: false };
         for &c in &n.children {
             let k = &self.nodes[c];
             let (bytes, files, done) = match (k.is_dir, k.dir_size) {
@@ -1098,7 +1098,7 @@ mod tests {
     }
 
     fn sz(bytes: u64, files: u64, done: bool) -> DirSize {
-        DirSize { bytes, files, done }
+        DirSize { bytes, files, done, partial: false }
     }
 
     /// share/ {A/, b/, a.txt (10 B)}, listed with sizes to follow. Returns the request generation.

@@ -736,7 +736,7 @@ mod tests {
     }
 
     fn sz(bytes: u64, done: bool) -> DirSize {
-        DirSize { bytes, files: bytes / 10, done }
+        DirSize { bytes, files: bytes / 10, done, partial: false }
     }
 
     fn row(t: &FileTable, name: &str) -> usize {

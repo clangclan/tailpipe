@@ -58,7 +58,7 @@ fn sized(listing: anyhow::Result<Dir>, path: &str, sep: &str, table: &[(&str, u6
         .map(|e| {
             let full = if path.is_empty() { e.name.clone() } else { format!("{path}{sep}{}", e.name) };
             let (bytes, files) = table.iter().find(|t| t.0 == full).map_or((0, 0), |t| (t.1, t.2));
-            (e.name.clone(), DirSize { bytes, files, done: true })
+            (e.name.clone(), DirSize { bytes, files, done: true, partial: false })
         })
         .collect();
     let sizes = (!sizes.is_empty()).then(|| Box::new(Sizes(sizes)) as Box<dyn SizeFeed>);

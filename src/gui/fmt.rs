@@ -172,8 +172,8 @@ mod tests {
         assert_eq!(count(999), "999");
         assert_eq!(count(1_000), "1,000");
         assert_eq!(count(1_234_567), "1,234,567");
-        assert_eq!(dir_size(&DirSize { bytes: 12_698, files: 3, done: true }), "12.4 KB");
-        assert_eq!(dir_size(&DirSize { bytes: 12_698, files: 3, done: false }), "12.4 KB…");
+        assert_eq!(dir_size(&DirSize { bytes: 12_698, files: 3, done: true, partial: false }), "12.4 KB");
+        assert_eq!(dir_size(&DirSize { bytes: 12_698, files: 3, done: false, partial: false }), "12.4 KB…");
     }
 
     #[test]

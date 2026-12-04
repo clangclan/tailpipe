@@ -79,8 +79,8 @@ fn sizes_follow_the_listing() {
     let done = finals(&events);
     assert_eq!(done.len(), 2, "{events:?}");
     assert_eq!(done["a"], dirsize::total(&root.join("a")));
-    assert_eq!(done["a"], DirSize { bytes: 71_005, files: 3, done: true });
-    assert_eq!(done["empty"], DirSize { bytes: 0, files: 0, done: true });
+    assert_eq!(done["a"], DirSize { bytes: 71_005, files: 3, done: true, partial: false });
+    assert_eq!(done["empty"], DirSize { bytes: 0, files: 0, done: true, partial: false });
     assert_eq!(sizes.next_event(), SizeEvent::End, "End stays End");
 }
 
@@ -126,7 +126,7 @@ fn a_truncated_listing_sizes_only_the_listed_folders() {
     let done = finals(&drain(&mut sizes, &listed, Duration::from_secs(20)));
     assert_eq!(done.keys().map(String::as_str).collect::<HashSet<_>>(), listed.into_iter().collect());
     for (i, name) in listed.iter().enumerate() {
-        assert_eq!(done[*name], DirSize { bytes: i as u64 + 1, files: 1, done: true });
+        assert_eq!(done[*name], DirSize { bytes: i as u64 + 1, files: 1, done: true, partial: false });
     }
 }
 
@@ -154,7 +154,7 @@ fn dropped_streams_free_the_walk_slots() {
     drop(held);
     let t = Instant::now();
     let events = drain(&mut third, &["inner"], Duration::from_secs(20));
-    assert_eq!(finals(&events)["inner"], DirSize { bytes: 3, files: 1, done: true });
+    assert_eq!(finals(&events)["inner"], DirSize { bytes: 3, files: 1, done: true, partial: false });
     assert!(t.elapsed() < Duration::from_secs(5), "the slots came free after {:?}", t.elapsed());
 }
 
@@ -260,7 +260,7 @@ fn stray_sizes_are_ignored_and_other_messages_end_the_stream() {
     })
     .take(10)
     .collect();
-    let s = |bytes, done| DirSize { bytes, files: 1, done };
+    let s = |bytes, done| DirSize { bytes, files: 1, done, partial: false };
     assert_eq!(
         got,
         [
