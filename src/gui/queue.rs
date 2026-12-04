@@ -238,6 +238,8 @@ struct Inner {
     state: Mutex<State>,
     ask_tx: Sender<ConflictAsk>,
     ask_rx: Receiver<ConflictAsk>,
+    /// The measurement store automatic mode reads ([`Queue::set_tuning_store`]).
+    tuning_store: Mutex<PathBuf>,
 }
 
 impl Inner {
@@ -280,6 +282,12 @@ fn worker(inner: Arc<Inner>, host: String) {
     }
 }
 
+/// A store path that names no file: `client::Options.tuning_store = None` would read the
+/// user's real store, which a queue without one (tests) must not.
+fn no_store() -> PathBuf {
+    std::env::temp_dir().join("tailpipe-no-tuning-store").join("none.json")
+}
+
 fn run_job(inner: &Arc<Inner>, id: u64) {
     let (spec, stats, abort) = {
         let mut st = inner.lock();
@@ -320,6 +328,8 @@ fn run_job(inner: &Arc<Inner>, id: u64) {
         abort: Some(abort.clone()),
         on_conflict: OnConflict::Ask(resolver),
         busy_retry: Some(BUSY_RETRY),
+        // Always a path: `None` would mean the default store even in tests.
+        tuning_store: Some(inner.tuning_store.lock().unwrap_or_else(|e| e.into_inner()).clone()),
         ..Default::default()
     };
     let local = spec.local.to_string_lossy().into_owned();
@@ -361,6 +371,7 @@ impl Queue {
             state: Mutex::new(State { next_id: 1, ..State::default() }),
             ask_tx,
             ask_rx,
+            tuning_store: Mutex::new(no_store()),
         };
         Queue { inner: Arc::new(inner) }
     }
@@ -479,6 +490,18 @@ impl Queue {
             }
         }
         st.snap.views.clone()
+    }
+
+    /// Read measurements for automatic mode from `path` in jobs that start from now on; `None`
+    /// reads none (every host is unmeasured). A new queue reads none.
+    pub fn set_tuning_store(&self, path: Option<PathBuf>) {
+        *self.inner.tuning_store.lock().unwrap_or_else(|e| e.into_inner()) = path.unwrap_or_else(no_store);
+    }
+
+    /// Job `id`'s counters, finished or not (tests).
+    pub fn stats(&self, id: u64) -> Option<crate::telemetry::Snapshot> {
+        let mut st = self.inner.lock();
+        st.rec(id).map(|r| r.stats.snapshot())
     }
 
     /// The counters of every job that is connecting or running, for the 전송 현황 window.

@@ -80,6 +80,14 @@ pub fn eta(d: Duration) -> String {
 pub fn error(e: &anyhow::Error) -> String {
     use crate::proto::status;
     use std::io::ErrorKind;
+    if let Some(b) = e.chain().find_map(|c| c.downcast_ref::<crate::bench::BenchError>()) {
+        use crate::bench::BenchError;
+        return match b {
+            BenchError::Busy => "상대가 다른 전송 중이라 측정할 수 없습니다".into(),
+            BenchError::Denied(m) => format!("상대 PC가 측정을 거부했습니다: {m}"),
+            BenchError::Unsupported(_) => "상대 Tailpipe가 측정을 지원하지 않습니다(0.4.0 이상 필요)".into(),
+        };
+    }
     if let Some(r) = e.downcast_ref::<crate::client::Refused>() {
         return match r.status {
             status::AUTH_FAILED => "연결 키가 다릅니다. 설정에서 같은 키를 넣으세요.".into(),
@@ -147,6 +155,17 @@ mod tests {
         assert!(error(&e).contains("종료되어"), "{}", error(&e));
         let e = crate::session::peer_failed("disk full");
         assert_eq!(error(&e), "상대 PC에서 오류가 나서 전송이 중단되었습니다 (disk full).");
+    }
+
+    #[test]
+    fn measurement_errors_read_in_korean() {
+        use crate::bench::BenchError;
+        let busy = anyhow::Error::new(BenchError::Busy).context("bench upload 1 stream(s)");
+        assert_eq!(error(&busy), "상대가 다른 전송 중이라 측정할 수 없습니다");
+        let denied = anyhow::Error::new(BenchError::Denied("nothing is shared".into()));
+        assert_eq!(error(&denied), "상대 PC가 측정을 거부했습니다: nothing is shared");
+        let old = anyhow::Error::new(BenchError::Unsupported("unknown operation 4".into())).context("bench");
+        assert_eq!(error(&old), "상대 Tailpipe가 측정을 지원하지 않습니다(0.4.0 이상 필요)");
     }
 
     #[test]

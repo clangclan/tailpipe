@@ -281,6 +281,9 @@ enum Act {
     Measure(String),
 }
 
+/// Why the 측정 buttons are off while transfers wait or run.
+const QUEUE_BUSY: &str = "전송 중에는 측정할 수 없습니다";
+
 /// A device in the 자동 조정 list.
 pub struct AutoRow {
     /// The host transfers use (the store's key).
@@ -537,6 +540,9 @@ impl SettingsPanel {
             paint::help(ui, pal, "Tailpipe가 있는 기기가 목록에 나타나면 여기서 측정할 수 있습니다.");
             return;
         }
+        if info.queue_busy {
+            paint::help(ui, pal, QUEUE_BUSY);
+        }
         ui.add_space(4.0);
         for row in &info.devices {
             egui::Frame::new()
@@ -563,7 +569,7 @@ impl SettingsPanel {
             },
             |ui| {
                 let why = if info.queue_busy {
-                    Some("전송 중에는 측정할 수 없습니다")
+                    Some(QUEUE_BUSY)
                 } else if info.measuring && !running {
                     Some("다른 기기를 측정하는 중입니다")
                 } else {
@@ -587,12 +593,7 @@ impl SettingsPanel {
             RowState::Running(step) => {
                 ui.horizontal(|ui| {
                     ui.add(egui::Spinner::new().size(12.0).color(pal.muted));
-                    let text = if *step == 0 {
-                        "측정 중…".to_string()
-                    } else {
-                        format!("측정 중… ({}/{})", step.min(&super::measure::STEPS), super::measure::STEPS)
-                    };
-                    line(ui, &text, pal.muted);
+                    line(ui, &super::measure::step_label(*step), pal.muted);
                 });
             }
             state => {
@@ -600,8 +601,10 @@ impl SettingsPanel {
                     Some(p) => line(ui, &measured_line(p, info.now), pal.muted),
                     None => line(ui, "측정 안 함", pal.muted),
                 }
-                if let RowState::Failed(e) = state {
-                    line(ui, e, pal.danger);
+                match state {
+                    RowState::Failed(e) => line(ui, e, pal.danger),
+                    RowState::Stopped(why) => line(ui, why, pal.muted),
+                    _ => {}
                 }
             }
         }
@@ -883,8 +886,12 @@ impl App {
         };
     }
 
-    /// Take in a finished measurement.
+    /// Take in a finished measurement, and stop a running one once a transfer is queued (the
+    /// two would share the link and the peer's session slots; spec §7).
     pub(super) fn poll_measure(&mut self) {
+        if self.measurer.busy() && self.transfers_busy() {
+            self.measurer.preempt();
+        }
         if self.measurer.poll().is_some() {
             self.reload_profiles();
         }
@@ -892,6 +899,7 @@ impl App {
 
     /// Keep measurements in `path` (tests; the window uses `tune::Store::default_path`).
     pub fn set_tuning_store(&mut self, path: Option<PathBuf>) {
+        self.queue.set_tuning_store(path.clone());
         self.tuning_store = path;
         self.reload_profiles();
     }
@@ -982,6 +990,38 @@ mod tests {
         f.psk = "ab".repeat(64);
         assert_eq!(f.check(), Ok(()));
         f.apply_to(&base).validate().unwrap();
+    }
+
+    /// Whether the 자동 조정 section with one device shows `text` as a label (not hover text).
+    fn auto_section_shows(queue_busy: bool, state: RowState, text: &str) -> bool {
+        use egui_kittest::kittest::Queryable;
+        let info = Info {
+            mode: Mode::Portable,
+            config: PathBuf::from("tailpipe.toml"),
+            log: PathBuf::from("tailpipe.log"),
+            devices: vec![AutoRow { host: "100.64.0.2".into(), label: "HOME-NAS".into(), last: None, state }],
+            queue_busy,
+            measuring: false,
+            now: 1_780_000_000,
+        };
+        let mut panel = SettingsPanel::new(&Config::default(), Mode::Portable, SvcState::Missing);
+        let pal = super::super::theme::palette(false);
+        let mut harness = egui_kittest::Harness::new_ui(|ui| {
+            let mut act = None;
+            panel.auto_section(ui, &pal, &info, &mut act);
+        });
+        // A running row's spinner repaints for ever.
+        harness.run_steps(2);
+        harness.query_by_label(text).is_some()
+    }
+
+    #[test]
+    fn a_busy_queue_says_why_measuring_is_off_in_plain_sight() {
+        assert!(auto_section_shows(true, RowState::Idle, QUEUE_BUSY));
+        assert!(!auto_section_shows(false, RowState::Idle, QUEUE_BUSY));
+        let stopped = RowState::Stopped(super::super::measure::PREEMPTED.into());
+        assert!(auto_section_shows(true, stopped, "전송이 시작되어 측정을 멈췄습니다"));
+        assert!(auto_section_shows(false, RowState::Running(3), "측정 중… (내려받기 1/2)"));
     }
 
     #[test]
