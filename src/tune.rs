@@ -243,7 +243,9 @@ pub fn choose(profile: Option<&Profile>, push: bool, t: &TransferConfig) -> Para
 
     // `validate` demands at least 8 slabs; that floor wins over a very small budget.
     let cap = ((t.memory_budget_mib as usize) / slab_mib as usize).max(8);
-    let pool_tx = ((r * (4.0 * rtt).max(2.0) / slab).ceil() as usize + 2 * streams as usize + 8).clamp(8, cap);
+    // `as usize` saturates (an absurd stored rate gives usize::MAX), so add without overflow.
+    let in_flight = (r * (4.0 * rtt).max(2.0) / slab).ceil() as usize;
+    let pool_tx = in_flight.saturating_add(2 * streams as usize + 8).clamp(8, cap);
     let pool_rx = ((pool_tx as f64 * 1.5).ceil() as usize).min(cap);
 
     let w = (pr.cpu.cores as usize / 2).clamp(2, 8);
@@ -259,6 +261,10 @@ pub fn choose(profile: Option<&Profile>, push: bool, t: &TransferConfig) -> Para
         Some(s) => ((2.0 * r / s).ceil() as usize).clamp(2, w),
         None => w,
     };
+    // In a pull the server compresses, with its own CPU, and a 0.3.x server keeps the
+    // requested level fixed: start at the configured level (0.3.0's default is 1) and let a
+    // 0.4.0 server adapt upward (`client_flag::ADAPTIVE_ZSTD`).
+    let zstd_level = if push { zstd_level } else { zstd_level.min(t.zstd_level.max(1)) };
     Params { slab_mib, streams, socket_buf, pool_tx, pool_rx, zstd_level, zstd_workers, adaptive: true }
 }
 
@@ -278,6 +284,17 @@ pub fn apply(t: &mut TransferConfig, p: &Params) {
     t.max_pool_slabs_rx = p.pool_rx;
     t.zstd_level = p.zstd_level;
     t.zstd_workers = p.zstd_workers;
+}
+
+/// A per-run slab override on top of chosen parameters: keep the pools' memory (count x
+/// slab), within `budget_mib / slab` and at least 8 slabs, as [`choose`] does.
+pub fn refit_pools(p: &mut Params, slab_mib: u32, budget_mib: u32) {
+    let (old, new) = (p.slab_mib.max(1) as usize, slab_mib.max(1) as usize);
+    let cap = (budget_mib as usize / new).max(8);
+    let refit = |count: usize| count.saturating_mul(old).div_ceil(new).clamp(8, cap);
+    p.pool_tx = refit(p.pool_tx);
+    p.pool_rx = refit(p.pool_rx);
+    p.slab_mib = slab_mib;
 }
 
 impl std::fmt::Display for Params {
@@ -360,8 +377,71 @@ mod tests {
     fn very_slow_link() {
         // A pull uses the download measurement; the upload one must not matter.
         let pr = profile(dir(110e6, 280e6, 0.5), dir(200e3, 210e3, 50.0));
+        assert_eq!(choose(Some(&pr), true, &TransferConfig::default()).streams, 6, "the upload measurement");
         let p = choose(Some(&pr), false, &TransferConfig::default());
-        assert_eq!(p, params(1, 2, 524_288, 13, 20, 9, 2));
+        // A pull starts at the configured level (the server compresses; see the next test).
+        assert_eq!(p, params(1, 2, 524_288, 13, 20, 1, 2));
+    }
+
+    #[test]
+    fn pull_starts_at_the_configured_level() {
+        // The server compresses in a pull, and an old server keeps the requested level
+        // fixed: this machine's fast CPU must not make a slow server start at level 6.
+        let pr = profile(dir(110e6, 280e6, 0.5), dir(110e6, 280e6, 0.5));
+        assert_eq!(choose(Some(&pr), true, &TransferConfig::default()).zstd_level, 6);
+        let p = choose(Some(&pr), false, &TransferConfig::default());
+        assert_eq!(p.zstd_level, 1);
+        assert!(p.adaptive, "a 0.4.0 server adapts upward from there");
+        // A higher configured level is the start, still not above what this side would pick.
+        let t = TransferConfig { zstd_level: 3, ..TransferConfig::default() };
+        assert_eq!(choose(Some(&pr), false, &t).zstd_level, 3);
+        let t = TransferConfig { zstd_level: 19, ..TransferConfig::default() };
+        assert_eq!(choose(Some(&pr), false, &t).zstd_level, 6);
+    }
+
+    #[test]
+    fn absurd_stored_values_do_not_overflow() {
+        let t = TransferConfig::default();
+        for (bps, rtt) in [
+            (1e300, 1e300),
+            (1e300, 0.5),
+            (f64::MAX, f64::MAX),
+            (f64::INFINITY, f64::INFINITY),
+            (f64::NAN, f64::NAN),
+            (-5e6, -3.0),
+            (0.0, 0.0),
+        ] {
+            let mut pr = profile(dir(bps, bps, rtt), dir(bps, bps, rtt));
+            pr.cpu.zstd_mbps = vec![(1, bps), (3, f64::NAN), (6, -1.0), (9, 1e300)];
+            for push in [true, false] {
+                let p = choose(Some(&pr), push, &t);
+                let mut t2 = t.clone();
+                apply(&mut t2, &p);
+                t2.validate().unwrap_or_else(|e| panic!("{bps} {rtt} {push}: {p}: {e:#}"));
+                assert!((8..=t.memory_budget_mib as usize).contains(&p.pool_tx), "{p}");
+                assert!((8..=t.memory_budget_mib as usize).contains(&p.pool_rx), "{p}");
+            }
+        }
+    }
+
+    #[test]
+    fn refit_pools_keeps_the_memory_for_another_slab() {
+        let budget = TransferConfig::default().memory_budget_mib;
+        // 16 x 16 MiB chosen, then a 1 MiB slab: the same bytes, within budget / slab.
+        let mut p = params(16, 6, 524_288, 16, 16, 6, 7);
+        refit_pools(&mut p, 1, budget);
+        assert_eq!((p.slab_mib, p.pool_tx, p.pool_rx), (1, 256, 256));
+        // 4 MiB x 21/32 -> 16 MiB: never below 8 slabs.
+        let mut p = params(4, 4, 524_288, 21, 32, 9, 2);
+        refit_pools(&mut p, 16, budget);
+        assert_eq!((p.slab_mib, p.pool_tx, p.pool_rx), (16, 8, 8));
+        // Never above budget / slab.
+        let mut p = params(4, 4, 524_288, 64, 96, 1, 4);
+        refit_pools(&mut p, 8, budget);
+        assert_eq!((p.slab_mib, p.pool_tx, p.pool_rx), (8, 32, 32));
+        let mut p = params(4, 4, 524_288, 21, 32, 9, 2);
+        refit_pools(&mut p, 2, budget);
+        assert_eq!((p.slab_mib, p.pool_tx, p.pool_rx), (2, 42, 64));
     }
 
     #[test]
