@@ -1,6 +1,6 @@
 //! The window: state, top bar, the two views, the transfer queue and the dialogs.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock, Weak};
 use std::time::{Duration, Instant};
@@ -16,16 +16,20 @@ use egui_phosphor::regular as icon;
 use super::conflict_dialog::ConflictDialog;
 use super::devices_panel::{Choice, DeviceList, Peer};
 use super::explorer::FileTable;
+use super::history::History;
 use super::loader::Loader;
+use super::measure::Measurer;
 use super::paint;
 use super::queue::{ConflictAsk, Direction, JobSpec, JobState, JobView, Queue};
 use super::queue_panel::{self, JobAction};
 use super::settings::{Mode, SettingsPanel, SvcState, probe_service};
 use super::source::{LocalSource, RemoteSource, RootKind, Source, local_roots};
+use super::status_window::{self, CpuMeter};
 use super::theme::{self, Palette};
 use super::tree::{LoadReq, Mods, NodeIcon, NodePath, PathStyle, RootSpec, TreeModel};
 use super::updater::{Outcome, Updater};
 use crate::config::Config;
+use crate::tune::Profile;
 
 pub(super) const LOCAL_TREE: u32 = 1;
 pub(super) const LOCAL_TREE_ID: &str = "local-tree";
@@ -213,6 +217,19 @@ pub struct App {
     file_dialog: Option<FileDialog>,
     /// The top bar's update button (idle unless offered).
     updater: Updater,
+    /// What the 전송 현황 window draws; sampled every frame, open or not.
+    pub(super) history: History,
+    /// The 전송 현황 window is open.
+    pub(super) status_open: bool,
+    /// The live jobs as of the last sample.
+    status_rows: Vec<status_window::JobRow>,
+    cpu: CpuMeter,
+    /// The settings panel's 측정 button.
+    pub(super) measurer: Measurer,
+    /// Where measurements are kept (`None`: nowhere, tests).
+    pub(super) tuning_store: Option<PathBuf>,
+    /// The stored measurements, by host.
+    pub(super) profiles: BTreeMap<String, Profile>,
 }
 
 impl App {
@@ -236,6 +253,7 @@ impl App {
         };
         let mut app = Self::with_parts(ctx, parts);
         app.config_error = config_error;
+        app.set_tuning_store(Some(crate::tune::Store::default_path()));
         app.roots_source = Some(local_root_specs);
         app.watch_drives();
         if let Some(s) = storage {
@@ -313,6 +331,13 @@ impl App {
             alive: Arc::new(()),
             file_dialog: None,
             updater: Updater::new(),
+            history: History::new(),
+            status_open: false,
+            status_rows: Vec::new(),
+            cpu: CpuMeter::default(),
+            measurer: Measurer::default(),
+            tuning_store: None,
+            profiles: BTreeMap::new(),
         };
         if p.fetch_devices {
             app.refresh_devices();
@@ -852,6 +877,60 @@ impl App {
         }
     }
 
+    /// True while a real (not previewed) transfer waits or runs.
+    pub(super) fn transfers_busy(&self) -> bool {
+        self.preview.is_none() && self.queue.busy()
+    }
+
+    /// The 전송 현황 record (pictures and tests feed it).
+    pub fn history_mut(&mut self) -> &mut History {
+        &mut self.history
+    }
+
+    /// Open or close the 전송 현황 window.
+    pub fn show_status(&mut self, open: bool) {
+        self.status_open = open;
+    }
+
+    /// Whether the 전송 현황 window is open.
+    pub fn status_shown(&self) -> bool {
+        self.status_open
+    }
+
+    /// Sample the live jobs (at most once a second) and draw the 전송 현황 window if it is open.
+    fn status(&mut self, ctx: &egui::Context, pal: &Palette) {
+        let now = Instant::now();
+        // The queue is read only when a sample is due, not every frame.
+        if self.history.due(now) {
+            let live = if self.preview.is_none() { self.queue.live_stats() } else { Vec::new() };
+            let feed: Vec<_> = live.iter().map(|(id, spec, s)| (*id, spec.dir == Direction::Push, *s)).collect();
+            self.history.update(now, &feed);
+            self.status_rows = status_window::rows(&live, &self.history);
+        }
+        if !self.status_rows.is_empty() {
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
+        if !self.status_open {
+            return;
+        }
+        let cpu = self.cpu.sample(now);
+        let rows = &self.status_rows;
+        let builder = egui::ViewportBuilder::default()
+            .with_title(status_window::TITLE)
+            .with_inner_size(status_window::SIZE)
+            .with_min_inner_size([520.0, 320.0]);
+        let hist = &self.history;
+        let close = ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("status"), builder, |ui, _class| {
+            egui::CentralPanel::no_frame().show(ui, |ui| status_window::show(ui, pal, hist, rows, cpu));
+            ui.ctx().input(|i| i.viewport().close_requested())
+        });
+        if close {
+            self.status_open = false;
+        }
+        // The CPU reading and the chart move once a second while the window is open.
+        ctx.request_repaint_after(Duration::from_secs(1));
+    }
+
     /// Show the same-name dialog for `ask`.
     pub fn ask(&mut self, ask: ConflictAsk) {
         self.dialog = Some(ConflictDialog::new(ask));
@@ -872,9 +951,9 @@ impl App {
 
     fn top_bar(&mut self, ui: &mut Ui, pal: &Palette) {
         let frame = egui::Frame::new().fill(pal.surface).inner_margin(Margin::symmetric(14, 8));
-        let (settings_open, view) = (self.settings_open, self.view);
+        let (settings_open, view, status_open) = (self.settings_open, self.view, self.status_open);
         let update = self.updater.button(self.preview.is_none() && self.queue.busy());
-        let (_, (gear, new_view, update_clicked)) = egui::Panel::top("top-bar")
+        let (_, (gear, chart, new_view, update_clicked)) = egui::Panel::top("top-bar")
             .frame(frame)
             .show(ui, |ui| {
                 egui::Sides::new().height(32.0).show(
@@ -890,16 +969,23 @@ impl App {
                             .selected(settings_open)
                             .min_size(vec2(34.0, 30.0));
                         let gear = ui.add(gear).on_hover_text("설정").clicked();
+                        let chart = egui::Button::new(RichText::new(icon::CHART_LINE).size(17.0))
+                            .selected(status_open)
+                            .min_size(vec2(34.0, 30.0));
+                        let chart = ui.add(chart).on_hover_text("전송 현황 창을 엽니다").clicked();
                         ui.add_space(8.0);
                         let new_view = view_switch(ui, pal, view);
                         let update_clicked = update.is_some_and(|b| update_button(ui, pal, b));
-                        (gear, new_view, update_clicked)
+                        (gear, chart, new_view, update_clicked)
                     },
                 )
             })
             .inner;
         if gear {
             self.toggle_settings();
+        }
+        if chart {
+            self.status_open = !self.status_open;
         }
         if let Some(v) = new_view {
             self.view = v;
@@ -1220,6 +1306,7 @@ impl eframe::App for App {
         self.pump();
         // Settings first: an applied key or port takes effect before the peer is (re)opened.
         self.poll_settings();
+        self.poll_measure();
         self.poll_updater(&ctx);
         self.sync_peer();
         self.handle_close(&ctx);
@@ -1238,6 +1325,7 @@ impl eframe::App for App {
         });
         self.os_drops(&ctx, &pal);
         self.dialogs(&ctx, &pal);
+        self.status(&ctx, &pal);
         self.flush();
         if self.preview.is_none() && self.queue.busy() {
             ctx.request_repaint_after(Duration::from_millis(250));
@@ -1261,6 +1349,7 @@ impl eframe::App for App {
 
     fn on_exit(&mut self) {
         self.updater.cancel();
+        self.measurer.abort();
         if !self.queue.shutdown(Duration::from_secs(5)) {
             log::warn!("some transfers were still stopping when the window closed");
         }
