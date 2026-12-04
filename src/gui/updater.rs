@@ -321,7 +321,9 @@ fn download(m: &Manifest, cancel: &AtomicBool, tx: &Sender<Event>, ctx: &egui::C
     }
 }
 
-/// Elevate the installed copy. It independently verifies and installs the staged release.
+/// Elevate the installed copy (`admin update`). It independently verifies the downloaded
+/// release, copies it into a folder only administrators can change and runs the new
+/// `tailpipe.exe admin install-staged` from there, which does the install steps.
 fn install(stage: &Path) -> Result<(), String> {
     let layout = crate::install::Layout::for_update().map_err(|e| format!("{e:#}"))?;
     let exe = layout.exe();

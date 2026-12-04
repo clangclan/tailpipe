@@ -1,5 +1,7 @@
 //! Installing, updating and removing Tailpipe (spec §11). The GUI writes a [`Plan`] and runs
-//! `tailpipe.exe admin install --plan <file>` elevated; [`admin_main`] carries it out.
+//! `tailpipe.exe admin install --plan <file>` elevated; [`admin_main`] carries it out. A
+//! one-click update runs `admin update` in the installed program, which verifies the release
+//! and runs the new program's `admin install-staged` from a protected stage.
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -317,18 +319,27 @@ fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// Every replacement is ready and flushed before the installed paths are touched.
-struct ProgramStage(PathBuf);
+/// The name of a [`ProgramStage`] in the program folder: this prefix and 32 lowercase hex digits.
+const STAGE_PREFIX: &str = ".tailpipe-update-";
+
+/// Every replacement is ready and flushed before the installed paths are touched. The folder
+/// is removed when this is dropped, unless it was only borrowed (`false`).
+struct ProgramStage(PathBuf, bool);
 
 impl ProgramStage {
     fn new(dir: &Path, private: bool) -> Result<Self> {
-        let path = dir.join(format!(".tailpipe-update-{}", update::stage_suffix()?));
+        let path = dir.join(format!("{STAGE_PREFIX}{}", update::stage_suffix()?));
         if private {
             crate::acl::create_update_dir(&path)?;
         } else {
             fs::create_dir(&path)?;
         }
-        Ok(Self(path))
+        Ok(Self(path, true))
+    }
+
+    /// A stage another process made and removes.
+    fn borrowed(path: &Path) -> Self {
+        Self(path.to_path_buf(), false)
     }
 
     fn copy(&self, source: &Path, name: &str, private: bool) -> Result<()> {
@@ -343,7 +354,9 @@ impl ProgramStage {
 
 impl Drop for ProgramStage {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        if self.1 {
+            let _ = fs::remove_dir_all(&self.0);
+        }
     }
 }
 
@@ -962,9 +975,87 @@ fn run_signed_update(source: &Path) -> Result<Report> {
         .map_or_else(|| build.into(), |i| i.version);
     let version = verify_staged_update(source, &stage, &update::RELEASE_KEY, &current, crate::acl::create_data_file)?;
     drop(source_dirs);
-    let plan = crate::gui::setup::update_plan(&layout.config(), &layout.desktop_lnk).map_err(|e| anyhow!(e))?;
     drop(installed_exe);
-    install_prepared(&plan, &layout, &mut WinSystem, &stage, &[CLI_EXE, GUI_EXE], &version)
+    // The new version knows its own install steps: run it from the protected stage. It works
+    // under this process's install lock and leaves the stage to this process to remove.
+    log::info!("installing the verified update {version} with its own installer");
+    relay_staged_install(&stage.0, |exe, args| {
+        std::process::Command::new(exe).args(args).status().map(|s| s.code().unwrap_or(-1))
+    })
+}
+
+/// Where `admin install-staged` leaves its [`AdminResult`] in the stage.
+fn staged_result(stage: &Path) -> PathBuf {
+    result_path(&stage.join("install"))
+}
+
+/// Run `admin install-staged --stage <stage>` with the staged, verified `tailpipe.exe` (`run`
+/// starts it and waits, returning its exit code) and relay what it reports.
+fn relay_staged_install(stage: &Path, run: impl FnOnce(&Path, &[OsString]) -> std::io::Result<i32>) -> Result<Report> {
+    let result = staged_result(stage);
+    config::remove_any(&result)?;
+    let exe = stage.join(GUI_EXE);
+    let args: Vec<OsString> = vec!["admin".into(), "install-staged".into(), "--stage".into(), stage.into()];
+    let code = run(&exe, &args).with_context(|| format!("run {}", exe.display()))?;
+    let text = match fs::read_to_string(&result) {
+        Ok(text) => text,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            bail!("새 버전의 설치 단계가 결과를 남기지 않고 끝났습니다 (종료 코드 {code}).")
+        }
+        Err(e) => return Err(e).with_context(|| format!("read {}", result.display())),
+    };
+    let r: AdminResult = serde_json::from_str(&text).context("read the new version's install result")?;
+    if r.ok {
+        Ok(Report { legacy_removed: false, notes: r.notes })
+    } else {
+        Err(anyhow!(r.error.unwrap_or_else(|| format!("the install failed (exit code {code})"))))
+    }
+}
+
+/// The stage `admin install-staged` was given must be one an installer made: a
+/// [`STAGE_PREFIX`] folder directly in `program_dir`, holding both programs, and `exe` (the
+/// running program) must be its `tailpipe.exe`.
+fn check_stage(stage: &Path, program_dir: &Path, exe: &Path) -> Result<()> {
+    let refused = || format!("{} is not an update stage of {}", stage.display(), program_dir.display());
+    let name = stage.file_name().and_then(|n| n.to_str()).with_context(refused)?;
+    let suffix = name.strip_prefix(STAGE_PREFIX).with_context(refused)?;
+    ensure!(
+        stage.is_absolute()
+            && suffix.len() == 32
+            && suffix.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            && stage.parent().is_some_and(|parent| same_file(parent, program_dir)),
+        refused()
+    );
+    let md = fs::symlink_metadata(stage).with_context(refused)?;
+    ensure!(md.is_dir() && md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0, refused());
+    ensure!(same_file(exe, &stage.join(GUI_EXE)), "install-staged must run from the stage's {GUI_EXE}");
+    for name in [GUI_EXE, CLI_EXE] {
+        let md = fs::symlink_metadata(stage.join(name)).with_context(|| format!("{name} is not staged"))?;
+        ensure!(md.is_file() && md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0, "{name} is not staged");
+    }
+    Ok(())
+}
+
+/// Install the verified pair in `stage` as an update ([`install_prepared`]). The stage stays:
+/// the installer that made it removes it.
+fn install_staged(plan: &Plan, layout: &Layout, sys: &mut dyn System, stage: &Path, version: &str) -> Result<Report> {
+    ensure!(plan.update, "install-staged only updates an installed copy");
+    install_prepared(plan, layout, sys, &ProgramStage::borrowed(stage), &[CLI_EXE, GUI_EXE], version)
+}
+
+/// `admin install-staged`, elevated, in the new program. `Err` = the stage was refused and no
+/// result is written; `Ok` carries the install's own outcome, for [`staged_result`].
+fn run_staged_install(stage: &Path) -> Result<Result<Report>> {
+    ensure!(crate::elevate::is_elevated(), "install-staged needs administrator rights");
+    let layout = Layout::for_update()?;
+    let _dirs = protected_program_dir(&layout.program_dir, false)?;
+    // Only administrators can change the stage, and it stays where it is while installing.
+    let _stage = crate::acl::hold_program_path(stage, true)?;
+    check_stage(stage, &layout.program_dir, &std::env::current_exe()?)?;
+    Ok((|| {
+        let plan = crate::gui::setup::update_plan(&layout.config(), &layout.desktop_lnk).map_err(|e| anyhow!(e))?;
+        install_staged(&plan, &layout, &mut WinSystem, stage, env!("CARGO_PKG_VERSION"))
+    })())
 }
 
 /// `<input>.result.json`: where `admin` commands leave their [`AdminResult`].
@@ -1103,6 +1194,12 @@ fn take_input(path: &Path) -> Result<String> {
 
 /// `tailpipe.exe admin ...`: the elevated half of the installer and the settings screen.
 /// - `install --plan <json>`: [`run_install`]
+/// - `update --staging <dir>`: in the installed program; verifies the signed release in `dir`,
+///   copies it into a stage only administrators can change and runs `install-staged` from there
+/// - `install-staged --stage <dir>`: in the staged new program; installs it as an update
+///   ([`install_staged`]) and leaves an [`AdminResult`] at [`staged_result`]. Older installed
+///   programs run this on the new one, so every later release must keep accepting it, with
+///   these arguments and this result file.
 /// - `uninstall`: elevates itself if needed, asks whether to delete the settings, [`run_uninstall`]
 /// - `apply-config --file <toml> --share <0|1>`: [`apply_config`]
 ///
@@ -1121,6 +1218,16 @@ pub fn admin_main(args: &[String]) -> i32 {
                 Err(e) => {
                     show_message("Tailpipe 업데이트", &format!("업데이트하지 못했습니다.\n\n{e:#}"));
                     1
+                }
+            }
+        }
+        Some("install-staged") => {
+            let Some(stage) = flag(args, "--stage").map(PathBuf::from) else { return 2 };
+            match run_staged_install(&stage) {
+                Ok(res) => write_result(&stage.join("install"), res.map(|r| r.notes)),
+                Err(e) => {
+                    log::error!("install-staged refused {}: {e:#}", stage.display());
+                    4
                 }
             }
         }
@@ -1526,6 +1633,100 @@ mod tests {
             assert_eq!(programs(&layout), (b"new gui".to_vec(), b"new cli".to_vec()), "{failing}: retried");
             let _ = fs::remove_dir_all(root);
         }
+    }
+
+    /// A stage as `admin update` leaves it: the new pair in a fresh stage of the program folder.
+    fn staged_pair(layout: &Layout) -> ProgramStage {
+        let stage = ProgramStage::new(&layout.program_dir, false).unwrap();
+        fs::write(stage.0.join(GUI_EXE), b"new gui").unwrap();
+        fs::write(stage.0.join(CLI_EXE), b"new cli").unwrap();
+        stage
+    }
+
+    /// The new exe installs from the stage the old one verified, with the update steps
+    /// (idle stop, replace, service, Installed apps last), and leaves the stage to its maker.
+    #[test]
+    fn the_staged_new_program_installs_the_update() {
+        let (root, layout, mut sys, p) = installed_with_service("install-staged");
+        let stage = staged_pair(&layout);
+        let report = install_staged(&p, &layout, &mut sys, &stage.0, "99.0.0").unwrap();
+        assert!(report.legacy_removed, "the fake machine has an old tsft service");
+        assert_eq!(programs(&layout), (b"new gui".to_vec(), b"new cli".to_vec()));
+        assert_eq!(sys.calls[..3], ["stop_if_idle(tailpipe)", "wait_stopped(tailpipe)", "secure_dir(config=true)"]);
+        assert_eq!(sys.calls.last().unwrap(), "register_uninstall");
+        assert_eq!(sys.uninstall.as_ref().unwrap().version, "99.0.0");
+        assert!(stage.0.is_dir(), "the stage belongs to the installer that made it");
+        // A failure puts the old pair back and the new one into the stage again.
+        let stage = staged_pair(&layout);
+        fs::write(layout.exe(), b"MZ gui").unwrap();
+        fs::write(layout.program_dir.join(CLI_EXE), b"MZ cli").unwrap();
+        sys.fail_once.push("start_service(tailpipe)".into());
+        assert!(install_staged(&p, &layout, &mut sys, &stage.0, "99.0.1").is_err());
+        assert_eq!(programs(&layout), old_pair());
+        assert_eq!(fs::read(stage.0.join(GUI_EXE)).unwrap(), b"new gui");
+        drop(stage);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// `admin install-staged` only takes a stage an installer made in the program folder, and
+    /// only from the program in it.
+    #[test]
+    fn install_staged_refuses_other_folders() {
+        let (root, layout) = setup("stage-check");
+        fs::create_dir_all(&layout.program_dir).unwrap();
+        let stage = staged_pair(&layout);
+        let exe = stage.0.join(GUI_EXE);
+        check_stage(&stage.0, &layout.program_dir, &exe).unwrap();
+        // The program must be the stage's own.
+        assert!(check_stage(&stage.0, &layout.program_dir, &layout.source_dir.join(GUI_EXE)).is_err());
+        // A folder with another name, or elsewhere.
+        let named = layout.program_dir.join(".tailpipe-update-x");
+        fs::create_dir(&named).unwrap();
+        fs::copy(&exe, named.join(GUI_EXE)).unwrap();
+        fs::copy(stage.0.join(CLI_EXE), named.join(CLI_EXE)).unwrap();
+        assert!(check_stage(&named, &layout.program_dir, &named.join(GUI_EXE)).is_err());
+        let elsewhere = layout.source_dir.join(stage.0.file_name().unwrap());
+        fs::create_dir(&elsewhere).unwrap();
+        fs::copy(&exe, elsewhere.join(GUI_EXE)).unwrap();
+        fs::copy(stage.0.join(CLI_EXE), elsewhere.join(CLI_EXE)).unwrap();
+        assert!(check_stage(&elsewhere, &layout.program_dir, &elsewhere.join(GUI_EXE)).is_err());
+        // Both programs must be there.
+        fs::remove_file(stage.0.join(CLI_EXE)).unwrap();
+        assert!(check_stage(&stage.0, &layout.program_dir, &exe).is_err());
+        // Relative and parent paths are refused.
+        assert!(check_stage(Path::new(r"..\x"), &layout.program_dir, &exe).is_err());
+        drop(stage);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// The old program runs the new one from the stage and passes on what it reports.
+    #[test]
+    fn admin_update_relays_the_staged_install() {
+        let (root, layout) = setup("relay");
+        fs::create_dir_all(&layout.program_dir).unwrap();
+        let stage = staged_pair(&layout);
+        let answer = |r: AdminResult, code: i32| {
+            let stage = stage.0.clone();
+            move |exe: &Path, args: &[OsString]| {
+                assert_eq!(exe, stage.join(GUI_EXE));
+                let want: Vec<OsString> =
+                    vec!["admin".into(), "install-staged".into(), "--stage".into(), stage.clone().into()];
+                assert_eq!(args, want);
+                fs::write(staged_result(&stage), serde_json::to_string(&r).unwrap()).unwrap();
+                Ok(code)
+            }
+        };
+        let ok = AdminResult { ok: true, error: None, notes: vec!["방화벽".into()] };
+        assert_eq!(relay_staged_install(&stage.0, answer(ok, 0)).unwrap().notes, ["방화벽"]);
+        let failed = AdminResult { ok: false, error: Some("start the service failed".into()), notes: vec![] };
+        let err = relay_staged_install(&stage.0, answer(failed, 1)).unwrap_err();
+        assert_eq!(format!("{err:#}"), "start the service failed");
+        // No result (a crash): the exit code is reported, and an old result is not reused.
+        let err = relay_staged_install(&stage.0, |_, _| Ok(101)).unwrap_err();
+        assert!(format!("{err:#}").contains("101"), "{err:#}");
+        assert!(relay_staged_install(&stage.0, |_, _| Err(std::io::Error::other("no exe"))).is_err());
+        drop(stage);
+        let _ = fs::remove_dir_all(root);
     }
 
     fn plan(psk: &str, share: Option<Share>, desktop: bool, update: bool) -> Plan {
