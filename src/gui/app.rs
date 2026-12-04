@@ -17,7 +17,7 @@ use super::conflict_dialog::ConflictDialog;
 use super::devices_panel::{Choice, DeviceList, Peer};
 use super::explorer::FileTable;
 use super::history::History;
-use super::loader::Loader;
+use super::loader::{Event, Loader};
 use super::measure::Measurer;
 use super::paint;
 use super::queue::{ConflictAsk, Direction, JobSpec, JobState, JobView, Queue};
@@ -442,20 +442,22 @@ impl App {
 
     fn pump(&mut self) {
         for l in self.local_loader.poll() {
+            let Event::Listed { result, .. } = l.event else { continue };
             self.local_inflight = self.local_inflight.saturating_sub(1);
-            self.local.apply(l.key.node, l.key.generation, l.result);
+            self.local.apply(l.key.node, l.key.generation, result);
         }
         if let Some(roots) = self.roots_rx.try_iter().last() {
             self.local.set_roots(roots);
         }
         for l in self.remote_loader.poll() {
+            let Event::Listed { result, .. } = l.event else { continue };
             self.remote_inflight = self.remote_inflight.saturating_sub(1);
             let k = l.key;
             let Some(r) = self.remote.as_mut() else { continue };
             if k.tree == r.tree_key {
-                r.tree.apply(k.node, k.generation, l.result);
+                r.tree.apply(k.node, k.generation, result);
             } else if k.tree == r.folders_key {
-                r.folders.apply(k.node, k.generation, l.result);
+                r.folders.apply(k.node, k.generation, result);
                 // Mark the open folder once its row exists.
                 if r.folders.selected_one().is_none()
                     && let Some(id) = r.folders.find(&r.table.path)
@@ -463,7 +465,7 @@ impl App {
                     r.folders.select(id, Mods::default());
                 }
             } else if k.tree == r.table_key {
-                r.table.apply(k.generation, l.result);
+                r.table.apply(k.generation, result);
             }
         }
         self.devices.poll();
