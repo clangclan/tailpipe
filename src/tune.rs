@@ -248,6 +248,7 @@ impl StoreFile {
     }
 
     /// The last profile the settings table can associate without resolving DNS on the UI thread.
+    #[cfg_attr(not(windows), allow(dead_code))] // only the Windows GUI shows profiles
     pub(crate) fn for_display(&self, host: &str, known_ip: Option<IpAddr>) -> Option<&Profile> {
         let host = host_key(host);
         match known_ip.or_else(|| self.addresses.get(&host).copied()) {
