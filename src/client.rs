@@ -61,7 +61,18 @@ impl Options {
         let adaptive = c.transfer.auto && {
             let store = tune::Store::open(&self.tuning_store.clone().unwrap_or_else(tune::Store::default_path));
             let profile = store.get(host);
-            let p = tune::choose(profile.as_ref(), push, &c.transfer);
+            let mut p = tune::choose(profile.as_ref(), push, &c.transfer);
+            // An explicit level is kept fixed; an explicit slab keeps the pools' memory.
+            if let Some(v) = self.zstd_level {
+                p.zstd_level = v;
+                p.adaptive = false;
+            }
+            if let Some(v) = self.slab_mib {
+                tune::refit_pools(&mut p, v, c.transfer.memory_budget_mib);
+            }
+            if let Some(v) = self.streams {
+                p.streams = v;
+            }
             tune::apply(&mut c.transfer, &p);
             let source = match &profile {
                 Some(pr) => format!("from the measurement of {}", measured_at(pr.measured_at)),
@@ -413,4 +424,75 @@ pub fn list(cfg: &Config, host: &str, path: &str) -> Result<Listing> {
     }
     let total = total.unwrap_or(entries.len() as u64).max(entries.len() as u64);
     Ok(Listing { entries, total, server: ack.message })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bench::{DirResult, NetProfile, RunResult};
+    use crate::tune::{CpuProfile, Profile, Store};
+
+    const HOST: &str = "test-peer";
+
+    /// A store with a fast-LAN measurement of `HOST` (-> 16 MiB slabs, 6 streams, level 6).
+    fn setup(name: &str) -> (Config, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("tailpipe-client-{name}-{}", hex::encode(auth::random_bytes::<6>())));
+        let path = dir.join("tuning.json");
+        let run = |bps: f64| RunResult { bytes_per_sec: bps, rtt_ms: 0.5, retrans_pct: None };
+        let d = DirResult { one: run(110e6), four: run(280e6) };
+        let profile = Profile {
+            measured_at: 1_780_000_000,
+            version: "0.4.0".into(),
+            net: NetProfile { up: d, down: d },
+            cpu: CpuProfile { cores: 24, zstd_mbps: vec![(1, 500.0), (3, 250.0), (6, 90.0), (9, 50.0)] },
+        };
+        Store::open(&path).put(HOST, &profile).unwrap();
+        let cfg = Config { psk: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff".into(), ..Default::default() };
+        (cfg, path)
+    }
+
+    #[test]
+    fn automatic_mode_without_overrides() {
+        let (cfg, store) = setup("auto");
+        let opts = Options { tuning_store: Some(store.clone()), ..Default::default() };
+        let (c, adaptive) = opts.apply(&cfg, HOST, true).unwrap();
+        assert!(adaptive);
+        let t = &c.transfer;
+        assert_eq!((t.slab_size_mib, t.data_streams, t.zstd_level), (16, 6, 6));
+        assert_eq!((t.max_pool_slabs_tx, t.max_pool_slabs_rx), (16, 16));
+        let _ = std::fs::remove_dir_all(store.parent().unwrap());
+    }
+
+    #[test]
+    fn a_level_override_turns_adaptation_off() {
+        let (cfg, store) = setup("level");
+        let opts = Options { zstd_level: Some(3), tuning_store: Some(store.clone()), ..Default::default() };
+        for push in [true, false] {
+            let (c, adaptive) = opts.apply(&cfg, HOST, push).unwrap();
+            assert_eq!(c.transfer.zstd_level, 3, "push {push}");
+            assert!(!adaptive, "an explicit level stays fixed (push {push})");
+            // The rest is still automatic.
+            assert_eq!(c.transfer.slab_size_mib, 16);
+        }
+        let _ = std::fs::remove_dir_all(store.parent().unwrap());
+    }
+
+    #[test]
+    fn a_slab_override_refits_the_pools() {
+        let (cfg, store) = setup("slab");
+        // 16 x 16 MiB chosen; with 1 MiB slabs the same memory is 256 slabs.
+        let opts = Options { slab_mib: Some(1), tuning_store: Some(store.clone()), ..Default::default() };
+        let (c, adaptive) = opts.apply(&cfg, HOST, true).unwrap();
+        assert!(adaptive);
+        let t = &c.transfer;
+        assert_eq!((t.slab_size_mib, t.max_pool_slabs_tx, t.max_pool_slabs_rx), (1, 256, 256));
+        // Manual mode keeps the configured pools.
+        let mut manual = cfg.clone();
+        manual.transfer.auto = false;
+        let (c, adaptive) = opts.apply(&manual, HOST, true).unwrap();
+        assert!(!adaptive);
+        let t = &c.transfer;
+        assert_eq!((t.slab_size_mib, t.max_pool_slabs_tx, t.max_pool_slabs_rx), (1, 64, 96));
+        let _ = std::fs::remove_dir_all(store.parent().unwrap());
+    }
 }
