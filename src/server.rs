@@ -845,28 +845,75 @@ fn bench_stream(mut s: TcpStream, upload: bool, bytes: &AtomicU64) -> std::io::R
 const MAX_SIZE_WALKS: usize = 2;
 /// How often a folder walk reports its totals so far.
 const SIZE_REPORT_EVERY: Duration = Duration::from_millis(250);
-/// Longest wait for a walk slot between two HEARTBEATs (they go out at least every second).
+/// Longest wait for a walk slot, or for transfers to end, between two HEARTBEATs (they go
+/// out at least every second).
 const SIZE_SLOT_WAIT: Duration = Duration::from_millis(900);
+/// How often a walk waiting for transfers to end looks again.
+const SIZE_TRANSFER_POLL: Duration = Duration::from_millis(50);
 /// A client that stops reading folder sizes for this long is dropped.
 const SIZE_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The server-wide count of running folder-size walks.
+/// The server-wide folder-size walk slots. A walk holds one for a single slice, then queues
+/// again at the back; slots go to the longest-waiting connection first, so many walks take
+/// turns and a small folder is not stuck behind big ones.
 #[derive(Default)]
 struct WalkSlots {
-    busy: Mutex<usize>,
-    freed: Condvar,
+    queue: Mutex<WalkQueue>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct WalkQueue {
+    /// Slots in use.
+    busy: usize,
+    /// Tickets waiting for a slot, longest-waiting first.
+    waiting: std::collections::VecDeque<u64>,
+    next_ticket: u64,
 }
 
 impl WalkSlots {
-    /// One of the [`MAX_SIZE_WALKS`] slots, waiting up to `wait` for one to come free.
-    fn take(&self, wait: Duration) -> Option<WalkSlot<'_>> {
-        let busy = self.busy.lock().unwrap();
-        let (mut busy, _) = self.freed.wait_timeout_while(busy, wait, |b| *b >= MAX_SIZE_WALKS).unwrap();
-        if *busy >= MAX_SIZE_WALKS {
+    /// A place at the back of the queue for a slot.
+    fn queue_up(&self) -> WalkTicket<'_> {
+        let mut q = self.queue.lock().unwrap();
+        let id = q.next_ticket;
+        q.next_ticket += 1;
+        q.waiting.push_back(id);
+        WalkTicket { slots: self, id: Some(id) }
+    }
+}
+
+/// A place in the queue for a walk slot; dropping it leaves the queue.
+struct WalkTicket<'a> {
+    slots: &'a WalkSlots,
+    /// `None` once the ticket was turned into a slot.
+    id: Option<u64>,
+}
+
+impl<'a> WalkTicket<'a> {
+    /// The slot, once this ticket is first in the queue and one is free, waiting up to `wait`.
+    fn take(&mut self, wait: Duration) -> Option<WalkSlot<'a>> {
+        let id = self.id?;
+        let ready = |q: &WalkQueue| q.busy < MAX_SIZE_WALKS && q.waiting.front() == Some(&id);
+        let q = self.slots.queue.lock().unwrap();
+        let (mut q, _) = self.slots.changed.wait_timeout_while(q, wait, |q| !ready(q)).unwrap();
+        if !ready(&q) {
             return None;
         }
-        *busy += 1;
-        Some(WalkSlot(self))
+        q.waiting.pop_front();
+        q.busy += 1;
+        self.id = None;
+        // The next in the queue may take another free slot.
+        self.slots.changed.notify_all();
+        Some(WalkSlot(self.slots))
+    }
+}
+
+impl Drop for WalkTicket<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.id {
+            self.slots.queue.lock().unwrap().waiting.retain(|t| *t != id);
+            self.slots.changed.notify_all();
+        }
     }
 }
 
@@ -875,8 +922,8 @@ struct WalkSlot<'a>(&'a WalkSlots);
 
 impl Drop for WalkSlot<'_> {
     fn drop(&mut self) {
-        *self.0.busy.lock().unwrap() -= 1;
-        self.0.freed.notify_one();
+        self.0.queue.lock().unwrap().busy -= 1;
+        self.0.changed.notify_all();
     }
 }
 
@@ -910,15 +957,17 @@ fn send_listing(inner: &Inner, mut s: TcpStream, dir: &Path, ip: IpAddr, authed:
     Ok(())
 }
 
-/// After a listing with `client_flag::DIR_SIZES`: walk each listed folder in turn (holding a
-/// [`WalkSlot`]) and send its totals in DIR_SIZE messages, every [`SIZE_REPORT_EVERY`] and
-/// once done. Returns early when the server stops; fails when a write fails.
+/// After a listing with `client_flag::DIR_SIZES`: walk each listed folder in turn, a slice per
+/// turn (see [`walk_turn`]) in thread background mode, and send its totals in DIR_SIZE
+/// messages, every [`SIZE_REPORT_EVERY`] and once done. Returns early when the server stops;
+/// fails when a write fails.
 fn send_sizes(inner: &Inner, s: &mut TcpStream, dir: &Path, entries: &[FileEntry]) -> Result<()> {
     s.set_write_timeout(Some(SIZE_WRITE_TIMEOUT))?;
+    // Lowest CPU and I/O priority: walks give way to transfers and everything else.
+    let _background = crate::dirsize::BackgroundGuard::enter();
     let slow = inner.cfg.dev.dir_size_slow_ms.map(Duration::from_millis);
-    let stopping = || inner.stopping.load(Ordering::SeqCst);
     let send = |s: &mut TcpStream, file_id: u32, d: crate::dirsize::DirSize| {
-        write_msg(s, &Msg::DirSize { file_id, bytes: d.bytes, files: d.files, done: d.done })
+        write_msg(s, &Msg::DirSize { file_id, bytes: d.bytes, files: d.files, done: d.done, partial: d.partial })
     };
     for e in entries.iter().filter(|e| e.is_dir()) {
         let path = dir.join(&e.rel_path);
@@ -929,34 +978,53 @@ fn send_sizes(inner: &Inner, s: &mut TcpStream, dir: &Path, entries: &[FileEntry
             send(s, e.file_id, crate::dirsize::DirSize { done: true, ..Default::default() })?;
             continue;
         }
-        let _slot = match inner.walks.take(Duration::ZERO) {
-            Some(slot) => slot,
-            None => loop {
-                if stopping() {
-                    return Ok(());
-                }
-                write_msg(s, &Msg::Heartbeat(crate::control::now_ms()))?;
-                if let Some(slot) = inner.walks.take(SIZE_SLOT_WAIT) {
-                    break slot;
-                }
-            },
-        };
         let mut walker = crate::dirsize::Walker::new(&path);
         loop {
-            if stopping() {
-                return Ok(());
-            }
+            let Some(slot) = walk_turn(inner, s)? else { return Ok(()) };
             let size = walker.step(if slow.is_some() { Duration::ZERO } else { SIZE_REPORT_EVERY });
+            if let Some(pause) = slow.filter(|_| !size.done) {
+                // A slow disk: the slice takes that long.
+                std::thread::sleep(pause);
+            }
+            // Give the slot back before writing: a slow reader holds up only its own walk.
+            drop(slot);
             send(s, e.file_id, size)?;
             if size.done {
                 break;
             }
-            if let Some(pause) = slow {
-                std::thread::sleep(pause);
-            }
         }
     }
     Ok(())
+}
+
+/// Wait for this connection's turn to walk one slice: no transfer session running (walks give
+/// way to transfers) and a walk slot free, first come first served. Sends a HEARTBEAT at least
+/// every second while waiting. `None` when the server stops.
+fn walk_turn<'a>(inner: &'a Inner, s: &mut TcpStream) -> Result<Option<WalkSlot<'a>>> {
+    let stopping = || inner.stopping.load(Ordering::SeqCst);
+    let transfers = || inner.active.count() > 0;
+    let mut ticket = inner.walks.queue_up();
+    let mut wait = Duration::ZERO;
+    loop {
+        if stopping() {
+            return Ok(None);
+        }
+        if transfers() {
+            let until = Instant::now() + wait;
+            while transfers() && !stopping() && Instant::now() < until {
+                std::thread::sleep(SIZE_TRANSFER_POLL);
+            }
+        } else if let Some(slot) = ticket.take(wait) {
+            if !transfers() {
+                return Ok(Some(slot));
+            }
+            // A transfer started while this walk waited for the slot: it goes first.
+            drop(slot);
+            ticket = inner.walks.queue_up();
+        }
+        write_msg(s, &Msg::Heartbeat(crate::control::now_ms()))?;
+        wait = SIZE_SLOT_WAIT;
+    }
 }
 
 /// Direct children of `dir`, folders first, then by name ignoring case; links, junctions and
@@ -1110,6 +1178,68 @@ mod tests {
         // Mid-walk: the only session slot is free and the server counts as idle.
         assert_eq!(gate.count(), 0);
         assert!(gate.close_if_idle(), "a folder walk must not hold an update back");
+        drop(sizes);
+        drop(stop);
+        serving.join().unwrap().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn folder_walks_pause_while_a_transfer_runs() {
+        use crate::dirsize::SizeEvent;
+        let dir = std::env::temp_dir().join(format!("tailpipe-sizes-yield-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("root");
+        for i in 0..400 {
+            let f = root.join(format!("big/s{}/f{i}.txt", i % 4));
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, b"x").unwrap();
+        }
+        let mut cfg = Config {
+            psk: "42".repeat(32),
+            port: 0,
+            server: crate::config::ServerConfig {
+                root: root.to_string_lossy().into_owned(),
+                bind: vec!["127.0.0.1".into()],
+                ..Default::default()
+            },
+            dev: crate::config::DevConfig { allow_loopback: true, dir_size_slow_ms: Some(100), ..Default::default() },
+            ..Default::default()
+        };
+        let server = Server::bind(cfg.clone(), Ui::Quiet).unwrap();
+        cfg.port = server.local_addrs()[0].port();
+        let gate = server.inner.active.clone();
+        let (stop, stopped) = crossbeam_channel::bounded(1);
+        let serving = std::thread::spawn(move || server.run(stopped));
+        let (_, mut sizes) = client::list_sized(&cfg, "127.0.0.1", "").unwrap();
+        assert!(matches!(sizes.next_event(), SizeEvent::Size(_, s) if !s.done));
+        // A transfer session starts: no new slices, only heartbeats.
+        gate.reserve(4).unwrap();
+        let t = Instant::now();
+        let (mut waiting, mut sized) = (0, Vec::new());
+        while t.elapsed() < Duration::from_millis(2500) {
+            match sizes.next_event() {
+                SizeEvent::Waiting => waiting += 1,
+                SizeEvent::Size(_, s) => sized.push((t.elapsed(), s)),
+                SizeEvent::End => panic!("the stream ended"),
+            }
+        }
+        // At most the slice already under way when the session started.
+        assert!(
+            sized.len() <= 1 && sized.iter().all(|(at, _)| *at < Duration::from_millis(300)),
+            "sizes during the transfer: {sized:?}"
+        );
+        assert!(waiting >= 2, "{waiting} heartbeats in 2.5 s");
+        // The session ends: the walk goes on.
+        gate.0.lock().unwrap().active -= 1;
+        let t = Instant::now();
+        loop {
+            match sizes.next_event() {
+                SizeEvent::Waiting => assert!(t.elapsed() < Duration::from_secs(2), "still waiting"),
+                SizeEvent::Size(..) => break,
+                SizeEvent::End => panic!("the stream ended"),
+            }
+        }
         drop(sizes);
         drop(stop);
         serving.join().unwrap().unwrap();

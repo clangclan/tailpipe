@@ -4,7 +4,7 @@
 //! Links and junctions are not followed and transfer temp files are not counted, the same
 //! as folder listings and transfers.
 
-use std::fs::ReadDir;
+use std::fs::DirEntry;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -32,20 +32,27 @@ pub enum SizeEvent {
     End,
 }
 
-/// Walks one folder tree. Folders that cannot be read are skipped.
+/// Walks one folder tree. Folders that cannot be read are skipped and make the totals
+/// `partial`.
+///
+/// Each folder is read to the end and closed within one step (its entries wait in memory),
+/// so between steps the walker holds no handle that would stop a folder being renamed.
 pub struct Walker {
+    /// Folders still to read.
     stack: Vec<PathBuf>,
-    current: Option<ReadDir>,
+    /// Entries of folders already read, not yet looked at.
+    pending: Vec<DirEntry>,
     total: DirSize,
 }
 
 impl Walker {
     pub fn new(dir: &Path) -> Walker {
-        Walker { stack: vec![dir.to_path_buf()], current: None, total: DirSize::default() }
+        Walker { stack: vec![dir.to_path_buf()], pending: Vec::new(), total: DirSize::default() }
     }
 
     /// Walk for about `budget` (at least a few entries), then return the totals so far;
-    /// `done` is set once nothing is left.
+    /// `done` is set once nothing is left. A folder is always read whole, so one with very
+    /// many entries can take a step past the budget.
     pub fn step(&mut self, budget: Duration) -> DirSize {
         if self.total.done {
             return self.total;
@@ -57,26 +64,24 @@ impl Walker {
             if work.is_multiple_of(64) && Instant::now() >= deadline {
                 return self.total;
             }
-            let Some(rd) = self.current.as_mut() else {
-                match self.stack.pop() {
-                    Some(d) => self.current = std::fs::read_dir(&d).ok(),
-                    None => {
-                        self.total.done = true;
-                        return self.total;
-                    }
-                }
+            let Some(ent) = self.pending.pop() else {
+                let Some(dir) = self.stack.pop() else {
+                    self.total.done = true;
+                    return self.total;
+                };
+                self.read(&dir);
+                // Reading a folder is the slow part: count it as a full round of work.
+                work = work.next_multiple_of(64) - 1;
                 continue;
             };
-            let Some(ent) = rd.next() else {
-                self.current = None;
-                continue;
-            };
-            let Ok(ent) = ent else { continue };
             let name = ent.file_name();
             if name.to_str().is_some_and(crate::pathutil::names_transfer_temp) {
                 continue;
             }
-            let Ok(md) = ent.metadata() else { continue };
+            let Ok(md) = ent.metadata() else {
+                self.total.partial = true;
+                continue;
+            };
             if !matches!(crate::fsio::metadata_redirects(&ent.path(), &md), Ok(false)) {
                 continue;
             }
@@ -89,6 +94,24 @@ impl Walker {
         }
     }
 
+    /// Read all of `dir` into `pending` and close it again.
+    fn read(&mut self, dir: &Path) {
+        match std::fs::read_dir(dir) {
+            Ok(rd) => {
+                for ent in rd {
+                    match ent {
+                        Ok(ent) => self.pending.push(ent),
+                        Err(_) => {
+                            self.total.partial = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            Err(_) => self.total.partial = true,
+        }
+    }
+
     /// Walk to the end.
     pub fn finish(&mut self) -> DirSize {
         loop {
@@ -97,6 +120,49 @@ impl Walker {
                 return s;
             }
         }
+    }
+}
+
+/// Background mode for the calling thread while it lives: lowest CPU and I/O priority, so
+/// folder walks give way to transfers and everything else (Windows; a no-op elsewhere).
+/// Entering again while already in background mode changes nothing, and dropping that inner
+/// guard leaves the outer one in effect. Stays on the thread that entered it (not `Send`).
+pub struct BackgroundGuard {
+    /// This guard switched background mode on, so it switches it off again.
+    began: bool,
+    _thread_bound: std::marker::PhantomData<*const ()>,
+}
+
+impl BackgroundGuard {
+    pub fn enter() -> BackgroundGuard {
+        #[cfg(windows)]
+        // SAFETY: the current thread's pseudo handle is always valid.
+        let began = unsafe {
+            use windows_sys::Win32::System::Threading::{
+                GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN,
+            };
+            SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) != 0
+        };
+        #[cfg(not(windows))]
+        let began = false;
+        BackgroundGuard { began, _thread_bound: std::marker::PhantomData }
+    }
+}
+
+impl Drop for BackgroundGuard {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        if self.began {
+            // SAFETY: as in `enter`; this is the thread that began background mode.
+            unsafe {
+                use windows_sys::Win32::System::Threading::{
+                    GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_END,
+                };
+                SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = self.began;
     }
 }
 
@@ -156,9 +222,9 @@ mod tests {
     }
 
     #[test]
-    fn missing_folder_is_empty_and_done() {
+    fn missing_folder_is_empty_done_and_partial() {
         let d = tmp("missing");
-        assert_eq!(total(&d.join("없음")), DirSize { bytes: 0, files: 0, done: true, partial: false });
+        assert_eq!(total(&d.join("없음")), DirSize { bytes: 0, files: 0, done: true, partial: true });
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -192,5 +258,132 @@ mod tests {
         assert_eq!(total(&d), DirSize { bytes: 2, files: 1, done: true, partial: false });
         let _ = std::fs::remove_dir_all(&d);
         let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn folders_being_walked_can_be_renamed_between_steps() {
+        let d = tmp("rename");
+        let walked = d.join("parent/walked");
+        // Many entries in the walked folder and in one below it: a zero-budget step stops
+        // in the middle of a folder.
+        for i in 0..300 {
+            std::fs::create_dir_all(walked.join("sub")).unwrap();
+            std::fs::write(walked.join(format!("f{i}")), b"x").unwrap();
+            std::fs::write(walked.join(format!("sub/g{i}")), b"y").unwrap();
+        }
+        let mut w = Walker::new(&walked);
+        let mut renamed = 0;
+        loop {
+            let s = w.step(Duration::ZERO);
+            if s.done {
+                break;
+            }
+            // The walked folder, the one below it and the parent: none is held open.
+            for (from, to) in [
+                (walked.join("sub"), walked.join("sub2")),
+                (walked.clone(), d.join("parent/walked2")),
+                (d.join("parent"), d.join("parent2")),
+            ] {
+                if let Err(e) = std::fs::rename(&from, &to) {
+                    panic!("rename {} between steps: {e}", from.display());
+                }
+                std::fs::rename(&to, &from).unwrap();
+            }
+            renamed += 1;
+        }
+        assert!(renamed >= 2, "the walk took {renamed} steps");
+        assert_eq!(w.step(Duration::ZERO), DirSize { bytes: 600, files: 600, done: true, partial: false });
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Denies the current user listing a folder until dropped.
+    struct Locked {
+        dir: PathBuf,
+        #[cfg(windows)]
+        user: String,
+    }
+
+    impl Locked {
+        #[cfg(windows)]
+        fn new(dir: &Path) -> Locked {
+            let user = match (std::env::var("USERDOMAIN"), std::env::var("USERNAME")) {
+                (Ok(d), Ok(u)) => format!("{d}\\{u}"),
+                (_, u) => u.expect("USERNAME"),
+            };
+            let l = Locked { dir: dir.to_path_buf(), user };
+            let ok = std::process::Command::new("icacls")
+                .arg(&l.dir)
+                .args(["/deny", &format!("{}:(RD)", l.user)])
+                .output()
+                .expect("run icacls")
+                .status
+                .success();
+            assert!(ok, "icacls /deny failed");
+            assert!(std::fs::read_dir(&l.dir).is_err(), "the folder should not be listable now");
+            l
+        }
+    }
+
+    impl Drop for Locked {
+        fn drop(&mut self) {
+            #[cfg(windows)]
+            let _ = std::process::Command::new("icacls").arg(&self.dir).args(["/remove:d", &self.user]).output();
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unreadable_folders_make_the_totals_partial() {
+        let d = tmp("partial");
+        std::fs::write(d.join("a.txt"), b"abc").unwrap();
+        std::fs::create_dir_all(d.join("mid/locked")).unwrap();
+        std::fs::write(d.join("mid/locked/secret.txt"), vec![0u8; 5000]).unwrap();
+        std::fs::write(d.join("mid/b.txt"), b"bb").unwrap();
+        std::fs::create_dir_all(d.join("open")).unwrap();
+        std::fs::write(d.join("open/c.txt"), b"c").unwrap();
+        {
+            let _lock = Locked::new(&d.join("mid/locked"));
+            assert_eq!(total(&d), DirSize { bytes: 6, files: 3, done: true, partial: true });
+            assert_eq!(total(&d.join("mid")), DirSize { bytes: 2, files: 1, done: true, partial: true });
+            assert_eq!(total(&d.join("open")), DirSize { bytes: 1, files: 1, done: true, partial: false });
+            // The walked folder itself unreadable.
+            assert_eq!(total(&d.join("mid/locked")), DirSize { bytes: 0, files: 0, done: true, partial: true });
+        }
+        assert_eq!(total(&d), DirSize { bytes: 5006, files: 4, done: true, partial: false });
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Whether the calling thread is in background mode: beginning it again fails then.
+    #[cfg(windows)]
+    fn in_background_mode() -> bool {
+        use windows_sys::Win32::Foundation::{ERROR_THREAD_MODE_ALREADY_BACKGROUND, GetLastError};
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN, THREAD_MODE_BACKGROUND_END,
+        };
+        // SAFETY: the current thread's pseudo handle is always valid.
+        unsafe {
+            if SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) != 0 {
+                SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
+                return false;
+            }
+            GetLastError() == ERROR_THREAD_MODE_ALREADY_BACKGROUND
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn background_guard_lowers_the_thread_until_dropped() {
+        std::thread::spawn(|| {
+            assert!(!in_background_mode());
+            let outer = BackgroundGuard::enter();
+            assert!(in_background_mode());
+            // Nested: dropping the inner guard leaves the outer one in effect.
+            drop(BackgroundGuard::enter());
+            assert!(in_background_mode());
+            drop(outer);
+            assert!(!in_background_mode());
+        })
+        .join()
+        .unwrap();
     }
 }

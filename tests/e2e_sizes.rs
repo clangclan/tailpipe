@@ -148,7 +148,7 @@ fn dropped_streams_free_the_walk_slots() {
         }
         held.push(s);
     }
-    // Both walk slots are taken: the third waits (heartbeats) instead of walking.
+    // Both walk slots are taken: the third waits (heartbeats) for its turn.
     let (_, mut third) = client::list_sized(&cfg, HOST, "small").unwrap();
     assert_eq!(third.next_event(), SizeEvent::Waiting);
     drop(held);
@@ -241,7 +241,7 @@ fn an_old_server_sends_no_sizes() {
 #[test]
 fn stray_sizes_are_ignored_and_other_messages_end_the_stream() {
     init_log();
-    let size = |file_id, bytes, done| Msg::DirSize { file_id, bytes, files: 1, done };
+    let size = |file_id, bytes, done| Msg::DirSize { file_id, bytes, files: 1, done, partial: false };
     let after = vec![
         size(1, 10, true),  // a file
         size(99, 10, true), // not listed
@@ -270,4 +270,69 @@ fn stray_sizes_are_ignored_and_other_messages_end_the_stream() {
         ]
     );
     assert_eq!(sizes.next_event(), SizeEvent::End);
+}
+
+#[test]
+fn unreadable_folders_are_sent_as_partial() {
+    if !permissions_can_deny_listing() {
+        return;
+    }
+    let dir = scratch("sizes-partial");
+    let root = dir.join("root");
+    write(&root.join("mixed/a.txt"), b"abc");
+    write(&root.join("mixed/locked/secret.txt"), &[0u8; 5000]);
+    write(&root.join("locked/secret.txt"), &[0u8; 7000]);
+    write(&root.join("open/b.txt"), b"bb");
+    let _locks = [Locked::new(&root.join("mixed/locked")), Locked::new(&root.join("locked"))];
+    let srv = TestServer::start(&root, |_| {});
+    let (_, mut sizes) = client::list_sized(&srv.client_cfg(), HOST, "").unwrap();
+    let done = finals(&drain(&mut sizes, &["locked", "mixed", "open"], Duration::from_secs(20)));
+    assert_eq!(done["mixed"], DirSize { bytes: 3, files: 1, done: true, partial: true });
+    assert_eq!(done["locked"], DirSize { bytes: 0, files: 0, done: true, partial: true });
+    assert_eq!(done["open"], DirSize { bytes: 2, files: 1, done: true, partial: false });
+}
+
+#[test]
+fn a_small_folder_is_sized_quickly_behind_big_walks() {
+    let dir = scratch("sizes-fair");
+    let root = dir.join("root");
+    // Each walk of `big` takes about 25 slices of 400 ms, ten seconds or more.
+    many_files(&root.join("big"), 1300);
+    write(&root.join("small/inner/f.txt"), b"abc");
+    let srv = TestServer::start(&root, |c| c.dev.dir_size_slow_ms = Some(400));
+    let cfg = srv.client_cfg();
+    // Two big walks take both walk slots.
+    let mut big = Vec::new();
+    for _ in 0..2 {
+        let (_, mut s) = client::list_sized(&cfg, HOST, "").unwrap();
+        match s.next_event() {
+            SizeEvent::Size(name, size) => assert!(name == "big" && !size.done, "{name} {size:?}"),
+            e => panic!("expected the first size of big, got {e:?}"),
+        }
+        big.push(s);
+    }
+    // Keep reading them so that they go on walking, until the small folder is done.
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let readers: Vec<_> = big
+        .into_iter()
+        .map(|mut s| {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    if s.next_event() == SizeEvent::End {
+                        break;
+                    }
+                }
+            })
+        })
+        .collect();
+    let t = Instant::now();
+    let (_, mut small) = client::list_sized(&cfg, HOST, "small").unwrap();
+    let events = drain(&mut small, &["inner"], Duration::from_secs(30));
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(finals(&events)["inner"], DirSize { bytes: 3, files: 1, done: true, partial: false });
+    assert!(t.elapsed() < Duration::from_secs(2), "the small folder waited {:?} behind the big walks", t.elapsed());
+    for r in readers {
+        r.join().unwrap();
+    }
 }
