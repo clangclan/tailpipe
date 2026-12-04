@@ -200,6 +200,8 @@ struct State {
     /// Hosts with a running worker thread.
     workers: HashSet<String>,
     finished: Vec<Finished>,
+    /// Kept until the graph takes its next sample, even if the user clears the queue.
+    final_counters: Vec<(u64, bool, crate::telemetry::Snapshot)>,
     finish_seq: u64,
     closing: bool,
     next_batch: u64,
@@ -227,6 +229,7 @@ impl State {
         self.rev += 1;
         let Some(r) = self.jobs.iter_mut().find(|r| r.id == id) else { return };
         r.state = state.clone();
+        self.final_counters.push((id, r.spec.dir == Direction::Push, r.stats.snapshot()));
         self.finish_seq += 1;
         self.finished.push(Finished { seq: self.finish_seq, id, spec: r.spec.clone(), state });
     }
@@ -506,12 +509,39 @@ impl Queue {
 
     /// The counters of every job that is connecting or running, for the 전송 현황 window.
     pub fn live_stats(&self) -> Vec<(u64, JobSpec, crate::telemetry::Snapshot)> {
-        let st = self.inner.lock();
+        Self::live_counters(&self.inner.lock())
+    }
+
+    fn live_counters(st: &State) -> Vec<(u64, JobSpec, crate::telemetry::Snapshot)> {
         st.jobs
             .iter()
             .filter(|r| matches!(r.state, JobState::Connecting | JobState::Running))
             .map(|r| (r.id, r.spec.clone(), r.stats.snapshot()))
             .collect()
+    }
+
+    pub(super) fn has_final_counters(&self) -> bool {
+        !self.inner.lock().final_counters.is_empty()
+    }
+
+    /// Read final and live counters under the same lock, so a completion cannot be skipped
+    /// between the two reads or counted twice.
+    pub fn sample_history(
+        &self,
+        history: &mut super::history::History,
+        now: Instant,
+    ) -> Vec<(u64, JobSpec, crate::telemetry::Snapshot)> {
+        let mut st = self.inner.lock();
+        let live = Self::live_counters(&st);
+        history.start_clock(now);
+        if !history.due(now) {
+            return live;
+        }
+        let mut feed = std::mem::take(&mut st.final_counters);
+        drop(st);
+        feed.extend(live.iter().map(|(id, spec, stats)| (*id, spec.dir == Direction::Push, *stats)));
+        history.update(now, &feed);
+        live
     }
 
     /// Jobs waiting for a same-name answer.

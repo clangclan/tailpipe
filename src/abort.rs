@@ -83,14 +83,18 @@ impl Abort {
     /// Track a socket so that `trigger`/`shutdown_sockets` can unblock its users. A socket
     /// already registered for `slot` is forgotten (our handle of it is closed).
     pub fn register(&self, slot: Slot, s: &TcpStream) {
-        if let Ok(c) = s.try_clone() {
-            let mut v = self.0.sockets.lock().unwrap();
-            if self.is_set() {
-                crate::net::shutdown_now(&c);
-            }
-            v.retain(|(k, _)| *k != slot);
-            v.push((slot, c));
+        let _ = self.try_register(slot, s);
+    }
+
+    pub(crate) fn try_register(&self, slot: Slot, s: &TcpStream) -> std::io::Result<()> {
+        let c = s.try_clone()?;
+        let mut v = self.0.sockets.lock().unwrap();
+        if self.is_set() {
+            crate::net::shutdown_now(&c);
         }
+        v.retain(|(k, _)| *k != slot);
+        v.push((slot, c));
+        Ok(())
     }
 
     /// Forget the socket of `slot` (closing our handle, so that the owner's close or

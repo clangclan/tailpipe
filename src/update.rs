@@ -74,35 +74,67 @@ impl Manifest {
     }
 }
 
-fn version_parts(v: &str) -> Vec<u64> {
-    let v = v.trim().trim_start_matches('v');
-    let core = v.split(['-', '+']).next().unwrap_or("");
-    core.split('.').map(|p| p.trim().parse().unwrap_or(0)).collect()
-}
-
-/// True if dotted version `a` is newer than `b` ("0.10.0" > "0.9.9"; a leading `v` and any
-/// `-pre`/`+build` suffix are ignored).
+/// Compare dotted versions and prerelease identifiers in SemVer order. A leading `v` and
+/// build metadata are ignored, and missing trailing components count as zero.
 pub fn version_newer(a: &str, b: &str) -> bool {
-    let (mut a, mut b) = (version_parts(a), version_parts(b));
-    let n = a.len().max(b.len());
-    a.resize(n, 0);
-    b.resize(n, 0);
-    a > b
+    use std::cmp::Ordering::{Equal, Greater, Less};
+    fn parts(v: &str) -> (&str, Option<&str>) {
+        let core = v.split('+').next().unwrap_or_default();
+        core.split_once('-').map_or((core, None), |(core, pre)| (core, Some(pre)))
+    }
+    fn decimal(a: &str, b: &str) -> std::cmp::Ordering {
+        let (a, b) = (a.trim_start_matches('0'), b.trim_start_matches('0'));
+        a.len().cmp(&b.len()).then_with(|| a.cmp(b))
+    }
+    let (a, b) = (a.trim().trim_start_matches('v'), b.trim().trim_start_matches('v'));
+    if !valid_version(a) || !valid_version(b) {
+        return false;
+    }
+    let ((a, a_pre), (b, b_pre)) = (parts(a), parts(b));
+    let count = a.split('.').count().max(b.split('.').count());
+    let pad = |v| std::iter::repeat_n(v, count);
+    for (a, b) in a.split('.').chain(pad("0")).zip(b.split('.').chain(pad("0"))).take(count) {
+        match decimal(a, b) {
+            Greater => return true,
+            Less => return false,
+            Equal => {}
+        }
+    }
+    match (a_pre, b_pre) {
+        (None, Some(_)) => true,
+        (Some(a), Some(b)) => {
+            let mut b = b.split('.');
+            for a in a.split('.') {
+                let Some(b) = b.next() else { return true };
+                let numeric = |s: &str| s.bytes().all(|c| c.is_ascii_digit());
+                let order = match (numeric(a), numeric(b)) {
+                    (true, true) => decimal(a, b),
+                    (true, false) => Less,
+                    (false, true) => Greater,
+                    (false, false) => a.cmp(b),
+                };
+                if order != Equal {
+                    return order == Greater;
+                }
+            }
+            false
+        }
+        _ => false,
+    }
 }
 
-/// `[0-9]+(\.[0-9]+)*([-+][0-9A-Za-z.-]+)?`: safe as a URL segment and a folder name.
+/// Numeric components with optional dotted prerelease and build identifiers.
 fn valid_version(v: &str) -> bool {
     if v.len() > MAX_VERSION_LEN {
         return false;
     }
-    let (core, suffix) = match v.find(['-', '+']) {
-        Some(i) => (&v[..i], Some(&v[i + 1..])),
-        None => (v, None),
-    };
-    let core_ok = core.split('.').all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
-    let suffix_ok =
-        suffix.is_none_or(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-'));
-    core_ok && suffix_ok
+    let (v, build) = v.split_once('+').map_or((v, None), |(v, build)| (v, Some(build)));
+    let (core, pre) = v.split_once('-').map_or((v, None), |(v, pre)| (v, Some(pre)));
+    let identifiers =
+        |s: &str| s.split('.').all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
+    core.split('.').all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        && pre.is_none_or(identifiers)
+        && build.is_none_or(identifiers)
 }
 
 fn is_lower_hex(s: &str, len: usize) -> bool {
@@ -205,9 +237,8 @@ pub fn check(src: &Source, current: &str) -> Result<Option<Manifest>> {
     Ok(version_newer(&m.version, current).then_some(m))
 }
 
-/// Download every file of `m` into `dir` (emptied first), checking size and SHA-256.
-/// `progress(done, total)` is called as bytes arrive; setting `cancel` stops. On any failure
-/// `dir` is removed. Returns the path of `tailpipe.exe` in `dir`.
+/// Download the signed manifest and each file into a fresh `dir`, checking size and SHA-256.
+/// `progress(done, total)` is called as executable bytes arrive; setting `cancel` stops.
 pub fn download(
     src: &Source,
     m: &Manifest,
@@ -217,6 +248,7 @@ pub fn download(
 ) -> Result<PathBuf> {
     // The names and version become paths and URLs; never trust an unchecked manifest.
     validate(m)?;
+    fs::create_dir(dir).with_context(|| format!("create {}", dir.display()))?;
     let result = download_into(src, m, dir, cancel, progress);
     if result.is_err() {
         let _ = fs::remove_dir_all(dir);
@@ -231,14 +263,15 @@ fn download_into(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(u64, u64),
 ) -> Result<PathBuf> {
-    match fs::remove_dir_all(dir) {
-        Err(e) if e.kind() != ErrorKind::NotFound => {
-            return Err(e).with_context(|| format!("remove {}", dir.display()));
-        }
-        _ => {}
-    }
-    fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     let agent = agent();
+    let manifest = get_small(&agent, &src.file_url(&m.version, MANIFEST))?;
+    let sig = get_small(&agent, &src.file_url(&m.version, SIGNATURE))?;
+    let verified = verify(&src.key, &manifest, std::str::from_utf8(&sig).context("update signature is not text")?)?;
+    ensure!(verified == *m, "the signed release manifest changed; check for updates again");
+    for (name, data) in [(MANIFEST, manifest), (SIGNATURE, sig)] {
+        let path = dir.join(name);
+        File::create_new(&path)?.write_all(&data).with_context(|| format!("write {}", path.display()))?;
+    }
     let total: u64 = m.files.iter().map(|f| f.size).sum();
     let mut done = 0u64;
     progress(done, total);
@@ -251,7 +284,7 @@ fn download_into(
         let resp = agent.get(&url).call().with_context(|| format!("GET {url}"))?;
         let mut body = resp.into_body().into_reader();
         let part = dir.join(format!("{}.part", f.name));
-        let mut out = File::create(&part).with_context(|| format!("create {}", part.display()))?;
+        let mut out = File::create_new(&part).with_context(|| format!("create {}", part.display()))?;
         let mut hasher = Sha256::new();
         let mut got = 0u64;
         loop {
@@ -275,18 +308,20 @@ fn download_into(
         out.sync_all().with_context(|| format!("flush {}", part.display()))?;
         drop(out);
         ensure!(hex::encode(hasher.finalize()) == f.sha256, "{} does not match its SHA-256", f.name);
-        fs::rename(&part, dir.join(&f.name)).with_context(|| format!("rename {}", part.display()))?;
+        let exe = dir.join(&f.name);
+        crate::fsio::retry_replace(&exe, || crate::fsio::publish_new_file(&part, &exe))
+            .with_context(|| format!("rename {}", part.display()))?;
     }
     Ok(dir.join(FILES[0]))
 }
 
-/// `%LOCALAPPDATA%\Tailpipe\update` (Windows); `None` elsewhere or without the variable.
+/// `%LOCALAPPDATA%\Tailpipe\update-requests` (Windows); `None` elsewhere or without the variable.
 pub fn staging_root() -> Option<PathBuf> {
     #[cfg(windows)]
     {
         std::env::var_os("LOCALAPPDATA")
             .filter(|v| !v.is_empty())
-            .map(|d| PathBuf::from(d).join("Tailpipe").join("update"))
+            .map(|d| PathBuf::from(d).join("Tailpipe").join("update-requests"))
     }
     #[cfg(not(windows))]
     {
@@ -294,20 +329,74 @@ pub fn staging_root() -> Option<PathBuf> {
     }
 }
 
-/// Remove every folder under `root` except the one named `keep`. Errors are ignored.
-pub fn clean_staging(root: &Path, keep: Option<&str>) {
-    let Ok(entries) = fs::read_dir(root) else { return };
-    for entry in entries.flatten() {
-        if keep.is_some_and(|k| entry.file_name() == *k) {
-            continue;
+#[cfg(windows)]
+pub(crate) fn stage_suffix() -> Result<String> {
+    let mut random = [0u8; 16];
+    getrandom::getrandom(&mut random).map_err(|e| anyhow!("could not choose an update staging directory: {e}"))?;
+    Ok(hex::encode(random))
+}
+
+/// Exclusive ownership from the start of a download until its install has finished.
+#[cfg(windows)]
+#[derive(Debug)]
+pub(crate) struct Staging {
+    path: PathBuf,
+    lease: Option<File>,
+}
+
+#[cfg(windows)]
+impl Staging {
+    const MARKER: &str = "active.lock";
+
+    pub fn new(root: &Path) -> Result<Self> {
+        use std::os::windows::fs::OpenOptionsExt;
+        fs::create_dir_all(root)?;
+        let path = root.join(format!("request-{}", stage_suffix()?));
+        fs::create_dir(&path)?;
+        let mut stage = Self { path, lease: None };
+        stage.lease = Some(
+            fs::OpenOptions::new().write(true).create_new(true).share_mode(0).open(stage.path.join(Self::MARKER))?,
+        );
+        Ok(stage)
+    }
+
+    pub fn release(&self) -> PathBuf {
+        self.path.join("release")
+    }
+
+    pub fn clean_abandoned(root: &Path) {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT};
+        let Ok(entries) = fs::read_dir(root) else { return };
+        for entry in entries.flatten() {
+            if !entry.file_name().to_str().and_then(|n| n.strip_prefix("request-")).is_some_and(|s| is_lower_hex(s, 32))
+            {
+                continue;
+            }
+            if !entry.metadata().is_ok_and(|md| md.is_dir() && md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0)
+            {
+                continue;
+            }
+            let path = entry.path();
+            // A stage just created, with no marker yet, and an active stage both fail this open.
+            if let Ok(lease) = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(path.join(Self::MARKER))
+            {
+                drop(lease);
+                let _ = fs::remove_dir_all(path);
+            }
         }
-        let path = entry.path();
-        // A link (symlink or junction) is removed itself, never followed.
-        if entry.file_type().is_ok_and(|t| t.is_dir()) {
-            let _ = fs::remove_dir_all(&path);
-        } else if fs::remove_file(&path).is_err() {
-            let _ = fs::remove_dir(&path);
-        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Staging {
+    fn drop(&mut self) {
+        drop(self.lease.take());
+        let _ = fs::remove_dir_all(&self.path);
     }
 }
 
@@ -443,26 +532,31 @@ mod tests {
         assert!(!version_newer("0.2", "0.2.0"));
         assert!(version_newer("v0.3.0", "0.2.9"));
         assert!(!version_newer("0.2.1-rc.1", "0.2.1"));
+        assert!(version_newer("0.2.1", "0.2.1-rc.1"));
+        assert!(version_newer("0.2.1-rc.10+build.2", "0.2.1-rc.2+build.99"));
+        assert!(version_newer("0.2.1-rc.1.hotfix", "0.2.1-rc.1"));
+        assert!(version_newer("0.2.1-rc.alpha", "0.2.1-rc.999"));
+        assert!(!version_newer("0.2.1-rc.1+build.2", "0.2.1-rc.1+build.1"));
         assert!(!version_newer("0.2.1+build", "0.2.1"));
     }
 
+    #[cfg(windows)]
     #[test]
-    fn clean_staging_keeps_only_keep() {
+    fn staging_cleanup_preserves_concurrent_downloads() {
         let root = temp_dir("staging");
-        for d in ["0.3.0", "0.3.1", "junk"] {
-            std::fs::create_dir_all(root.join(d).join("sub")).unwrap();
-            std::fs::write(root.join(d).join("sub").join("f"), b"x").unwrap();
-        }
-        std::fs::write(root.join("loose.part"), b"x").unwrap();
-        clean_staging(&root, Some("0.3.1"));
-        let mut left: Vec<_> =
-            std::fs::read_dir(&root).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
-        left.sort();
-        assert_eq!(left, ["0.3.1"]);
-        assert!(root.join("0.3.1").join("sub").join("f").is_file());
-        clean_staging(&root, None);
-        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
-        clean_staging(&root.join("missing"), None);
-        let _ = std::fs::remove_dir_all(&root);
+        let first = Staging::new(&root).unwrap();
+        fs::create_dir(first.release()).unwrap();
+        fs::write(first.release().join(SIGNATURE), b"active").unwrap();
+        let second = Staging::new(&root).unwrap();
+        assert_ne!(first.release(), second.release());
+        let mut abandoned = Staging::new(&root).unwrap();
+        drop(abandoned.lease.take());
+        Staging::clean_abandoned(&root);
+        assert_eq!(fs::read(first.release().join(SIGNATURE)).unwrap(), b"active");
+        assert!(second.path.is_dir());
+        assert!(!abandoned.path.exists());
+        drop((first, second));
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+        fs::remove_dir_all(root).unwrap();
     }
 }

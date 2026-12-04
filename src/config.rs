@@ -154,8 +154,8 @@ impl TransferConfig {
         ensure!((1..=32).contains(&self.zstd_workers), "transfer.zstd_workers must be 1..=32");
         ensure!((1..=32).contains(&self.disk_workers), "transfer.disk_workers must be 1..=32");
         ensure!((1..=8).contains(&self.reader_threads), "transfer.reader_threads must be 1..=8");
-        ensure!(self.max_pool_slabs_tx >= 8, "transfer.max_pool_slabs_tx must be >= 8");
-        ensure!(self.max_pool_slabs_rx >= 8, "transfer.max_pool_slabs_rx must be >= 8");
+        ensure!(self.max_pool_slabs_tx >= MIN_POOL_SLABS, "transfer.max_pool_slabs_tx must be >= {MIN_POOL_SLABS}");
+        ensure!(self.max_pool_slabs_rx >= MIN_POOL_SLABS, "transfer.max_pool_slabs_rx must be >= {MIN_POOL_SLABS}");
         ensure!(self.heartbeat_timeout_s >= 3, "transfer.heartbeat_timeout_s must be >= 3");
         Ok(())
     }
@@ -164,6 +164,8 @@ impl TransferConfig {
         self.socket_buf_bytes.unwrap_or(self.socket_buf_mib as usize * 1024 * 1024)
     }
 }
+
+pub(crate) const MIN_POOL_SLABS: usize = 8;
 
 impl Config {
     pub fn psk_bytes(&self) -> Result<Vec<u8>> {
@@ -246,12 +248,21 @@ fn save_atomic(
 
 struct TempConfig(PathBuf);
 
+const TEMP_CONFIG_PREFIX: &str = ".tailpipe-config-";
+
+#[cfg(windows)]
+pub(crate) fn is_temp_config_name(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .and_then(|s| s.strip_prefix(TEMP_CONFIG_PREFIX)?.strip_suffix(".tmp"))
+        .is_some_and(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+}
+
 impl TempConfig {
     fn create(dir: &Path, open: impl Fn(&Path) -> std::io::Result<std::fs::File>) -> Result<(Self, std::fs::File)> {
         // A private name for each writer also leaves any legacy `tailpipe.toml.new` entry alone.
         for _ in 0..16 {
             let id = hex::encode(crate::auth::random_bytes::<16>());
-            let path = dir.join(format!(".tailpipe-config-{id}.tmp"));
+            let path = dir.join(format!("{TEMP_CONFIG_PREFIX}{id}.tmp"));
             match open(&path) {
                 Ok(file) => return Ok((Self(path), file)),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,

@@ -18,7 +18,7 @@ use super::theme::Palette;
 use crate::bench::DirResult;
 use crate::config::Config;
 use crate::install::{AdminResult, result_path};
-use crate::tune::Profile;
+use crate::tune::{Profile, host_key};
 
 /// State of the Windows service that shares this PC's folder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -537,7 +537,7 @@ impl SettingsPanel {
             return;
         }
         if info.devices.is_empty() {
-            paint::help(ui, pal, "Tailpipe가 있는 기기가 목록에 나타나면 여기서 측정할 수 있습니다.");
+            paint::help(ui, pal, "Tailpipe 기기를 선택하거나 주소를 직접 입력하면 여기서 측정할 수 있습니다.");
             return;
         }
         if info.queue_busy {
@@ -853,19 +853,33 @@ impl App {
         }
     }
 
-    /// The devices with Tailpipe, labelled as the device picker shows them, with what was
-    /// measured last and whether a measurement runs.
+    /// Discoverable Tailpipe peers and the selected typed peer, with their last measurements.
     fn auto_rows(&self) -> Vec<AutoRow> {
-        self.devices
-            .devices
-            .iter()
-            .filter(|d| d.has_tailpipe == Some(true))
-            .filter_map(|d| self.devices.peer_for(&Choice::Device { id: d.dev.id.clone(), name: d.dev.name.clone() }))
-            .map(|p| AutoRow {
-                last: self.profiles.get(&p.host).cloned(),
-                state: self.measurer.state(&p.host),
-                host: p.host,
-                label: p.label,
+        let peers =
+            self.devices.devices.iter().filter(|d| d.has_tailpipe == Some(true)).filter_map(|d| {
+                self.devices.peer_for(&Choice::Device { id: d.dev.id.clone(), name: d.dev.name.clone() })
+            });
+        let typed = match &self.devices.selected {
+            Some(choice @ Choice::Typed(_)) => self.devices.peer_for(choice),
+            _ => None,
+        };
+        let mut seen = std::collections::HashSet::new();
+        peers
+            .chain(typed)
+            .filter_map(|p| seen.insert(host_key(&p.host)).then_some(p))
+            .map(|p| {
+                let key = host_key(&p.host);
+                let ip = key.parse().ok().or_else(|| {
+                    let mut matching = self.devices.devices.iter().filter(|d| host_key(&d.dev.dns_name) == key);
+                    let device = matching.next()?;
+                    if matching.next().is_none() { device.dev.ip } else { None }
+                });
+                AutoRow {
+                    last: self.profiles.for_display(&key, ip).cloned(),
+                    state: self.measurer.state(&p.host),
+                    host: p.host,
+                    label: p.label,
+                }
             })
             .collect()
     }
@@ -881,7 +895,7 @@ impl App {
     /// Re-read the stored measurements.
     pub(super) fn reload_profiles(&mut self) {
         self.profiles = match &self.tuning_store {
-            Some(p) => crate::tune::Store::open(p).all(),
+            Some(p) => crate::tune::Store::open(p).snapshot(),
             None => Default::default(),
         };
     }
@@ -938,6 +952,27 @@ impl App {
 mod tests {
     use super::*;
     use crate::config::{Config, program_data_path};
+
+    #[test]
+    fn auto_tune_includes_a_typed_peer_without_discovery() {
+        let mut app =
+            App::with_source(&egui::Context::default(), std::sync::Arc::new(crate::gui::source::LocalSource), vec![]);
+        app.devices.selected = Some(Choice::Typed("HOME-NAS".into()));
+        let profile =
+            Profile { measured_at: 1, version: "0.4.0".into(), net: Default::default(), cpu: Default::default() };
+        let dir =
+            std::env::temp_dir().join(format!("tailpipe-auto-row-{}", hex::encode(crate::auth::random_bytes::<8>())));
+        let store = dir.join("tuning.json");
+        crate::tune::Store::open(&store).put("home-nas", &profile).unwrap();
+        app.set_tuning_store(Some(store));
+        app.preview_measure_error("home-nas", "연결할 수 없습니다");
+        let rows = app.auto_rows();
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].host.as_str(), rows[0].label.as_str()), ("HOME-NAS", "HOME-NAS"));
+        assert_eq!(rows[0].last.as_ref(), Some(&profile));
+        assert_eq!(rows[0].state, RowState::Failed("연결할 수 없습니다".into()));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn mode_follows_the_config_location() {

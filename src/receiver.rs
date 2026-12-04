@@ -84,7 +84,8 @@ struct St {
 }
 
 struct Active {
-    file: File,
+    /// Taken for commit so the publishing rename runs after the part is closed.
+    file: Option<File>,
     /// These stay open until after the part has been committed or cleaned up.
     _claim: Claim,
     _dir: Arc<Directory>,
@@ -95,6 +96,12 @@ struct Active {
     hasher: Xxh3,
     expect: Option<u64>,
     last_ckpt: u64,
+}
+
+impl Active {
+    fn file(&self) -> &File {
+        self.file.as_ref().expect("open part")
+    }
 }
 
 #[derive(Default)]
@@ -517,15 +524,17 @@ fn write_ckpt(path: &Path, e: &FileEntry, hwm: u64, expected: Option<Stamp>) -> 
     let ckpt = ckpt_path(path, e);
     let tmp = pathutil::ckpt_tmp_path(path, &e.rel_path, e.size, e.mtime_ns);
     storage::remove_temp(&tmp)?;
-    {
+    let result = (|| {
         let mut file = storage::open_temp(&tmp, true, true)?;
         file.write_all(&d)?;
         file.sync_data()?;
+        let expected = Stamp::read(&ckpt)?;
+        storage::commit(&tmp, file, &ckpt, expected, false)
+    })();
+    if result.is_err() {
+        let _ = storage::remove_temp(&tmp);
     }
-    if storage::metadata(&ckpt)?.is_some_and(|m| !m.is_file()) {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "checkpoint is not a regular file"));
-    }
-    fsio::replace_file(&tmp, &ckpt)
+    result
 }
 
 impl Shared<'_> {
@@ -616,7 +625,7 @@ impl Shared<'_> {
         }
         let file = storage::open_temp(&part, true, resume == 0)?;
         let a = st.active.insert(Box::new(Active {
-            file,
+            file: Some(file),
             _claim: claim,
             _dir: dir,
             path,
@@ -627,12 +636,12 @@ impl Shared<'_> {
             last_ckpt: resume,
         }));
         // Also on resume: a longer part file must not commit with trailing bytes.
-        a.file.set_len(slot.e.size)?;
+        a.file().set_len(slot.e.size)?;
         if resume > 0 {
             let mut pos = 0;
             while pos < resume {
                 let n = ((resume - pos) as usize).min(scratch.len());
-                fsio::read_exact_at(&a.file, &mut scratch[..n], pos)?;
+                fsio::read_exact_at(a.file(), &mut scratch[..n], pos)?;
                 a.hasher.update(&scratch[..n]);
                 pos += n as u64;
             }
@@ -723,7 +732,7 @@ impl Shared<'_> {
         }
         let Some(a) = st.active.as_mut() else { return Ok(()) };
         // The slot lock keeps writes, hash advancement, and the final rename ordered.
-        if let Err(e) = fsio::write_all_at(&a.file, data, off) {
+        if let Err(e) = fsio::write_all_at(a.file(), data, off) {
             return self.io_failure(slot, &mut st, "write", e);
         }
         Stats::add(&self.stats.data_bytes, data.len() as u64);
@@ -747,7 +756,12 @@ impl Shared<'_> {
         if slot.e.size < CKPT_MIN_SIZE || !due {
             return Ok(());
         }
-        a.file.sync_data()?;
+        if let Some(file) = &a.file {
+            file.sync_data()?;
+        } else {
+            // A failed commit already closed the part and synced it for this checkpoint.
+            storage::open_temp(&slot.part(&a.path), false, false)?;
+        }
         write_ckpt(&a.path, &slot.e, a.hashed, slot.expected)?;
         a.last_ckpt = a.hashed;
         Ok(())
@@ -772,7 +786,7 @@ impl Shared<'_> {
 
     /// Verify the whole-file hash and atomically move the part file into place.
     fn finalize(&self, slot: &Slot, st: &mut St) -> Result<()> {
-        let a = st.active.as_ref().expect("active file");
+        let a = st.active.as_mut().expect("active file");
         let got = a.hasher.digest();
         let expect = a.expect.unwrap_or_default();
         if got != expect {
@@ -781,11 +795,12 @@ impl Shared<'_> {
         }
         let r = (|| -> io::Result<()> {
             let times = std::fs::FileTimes::new().set_modified(fsio::ns_to_system_time(slot.e.mtime_ns));
-            a.file.set_times(times)?;
+            a.file().set_times(times)?;
             if slot.e.size >= CKPT_MIN_SIZE {
-                a.file.sync_data()?;
+                a.file().sync_data()?;
             }
-            storage::commit(&slot.part(&a.path), &a.file, &a.path, slot.expected, slot.e.attr & attr::READONLY != 0)
+            let file = a.file.take().expect("open part");
+            storage::commit(&slot.part(&a.path), file, &a.path, slot.expected, slot.e.attr & attr::READONLY != 0)
         })();
         if let Err(e) = r {
             return self.io_failure(slot, st, "commit", e);
@@ -870,7 +885,7 @@ fn advance_hash(a: &mut Active, off: u64, data: &[u8], scratch: &mut [u8]) -> io
         } else {
             let lim = if off > pos && off < c { off } else { c };
             let n = ((lim - pos) as usize).min(scratch.len());
-            fsio::read_exact_at(&a.file, &mut scratch[..n], pos)?;
+            fsio::read_exact_at(a.file(), &mut scratch[..n], pos)?;
             a.hasher.update(&scratch[..n]);
             pos += n as u64;
         }

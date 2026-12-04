@@ -1,18 +1,21 @@
 //! Installing, updating and removing Tailpipe (spec §11). The GUI writes a [`Plan`] and runs
 //! `tailpipe.exe admin install --plan <file>` elevated; [`admin_main`] carries it out.
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::ffi::OsString;
-use std::io::ErrorKind;
-use std::os::windows::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Read};
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::time::Duration;
 use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
 use crate::acl::Secured;
 use crate::config::{self, Config, TransferConfig};
 use crate::service::{self, FIREWALL_RULE, LEGACY_RULE, LEGACY_SERVICE, SERVICE_NAME};
+use crate::{fsio, update};
 
 /// The GUI program; the service runs it as `tailpipe.exe service-run --config <file>`.
 pub const GUI_EXE: &str = "tailpipe.exe";
@@ -82,6 +85,38 @@ impl Layout {
     pub fn config(&self) -> PathBuf {
         self.data_dir.join(config::FILE_NAME)
     }
+
+    /// Machine paths for the signed update command, obtained independently of its caller.
+    pub(crate) fn for_update() -> Result<Self> {
+        use windows_sys::Win32::UI::Shell::{
+            FOLDERID_CommonPrograms, FOLDERID_ProgramData, FOLDERID_ProgramFiles, FOLDERID_PublicDesktop,
+        };
+        Ok(Self {
+            program_dir: known_folder(&FOLDERID_ProgramFiles)?.join("Tailpipe"),
+            data_dir: known_folder(&FOLDERID_ProgramData)?.join("Tailpipe"),
+            start_menu_lnk: known_folder(&FOLDERID_CommonPrograms)?.join("Tailpipe.lnk"),
+            desktop_lnk: known_folder(&FOLDERID_PublicDesktop)?.join("Tailpipe.lnk"),
+            source_dir: PathBuf::new(),
+        })
+    }
+}
+
+pub(crate) fn known_folder(id: &windows_sys::core::GUID) -> Result<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::{KF_FLAG_DONT_VERIFY, SHGetKnownFolderPath};
+    let mut output = std::ptr::null_mut();
+    // SAFETY: Windows fills `output` with a NUL-terminated string owned by the caller.
+    unsafe {
+        let status = SHGetKnownFolderPath(id, KF_FLAG_DONT_VERIFY as u32, std::ptr::null_mut(), &mut output);
+        let path = (!output.is_null()).then(|| {
+            let len = (0..).take_while(|&i| *output.add(i) != 0).count();
+            let path = PathBuf::from(OsString::from_wide(std::slice::from_raw_parts(output, len)));
+            CoTaskMemFree(output.cast());
+            path
+        });
+        path.filter(|_| status >= 0).with_context(|| format!("resolve Windows known folder ({status:#x})"))
+    }
 }
 
 /// Machine-wide changes that need administrator rights.
@@ -90,6 +125,8 @@ pub trait System {
     fn remove_service(&mut self, name: &str) -> Result<bool>;
     /// Ok when the service is not installed or already stopped.
     fn stop_service(&mut self, name: &str) -> Result<()>;
+    /// Atomically refuse the update if a remote transfer already owns a slot.
+    fn stop_service_for_update(&mut self, name: &str) -> Result<bool>;
     /// Create, or update an existing, Tailpipe service running `exe` with `config`.
     fn install_service(&mut self, exe: &Path, config: &Path) -> Result<()>;
     fn start_service(&mut self, name: &str) -> Result<()>;
@@ -134,6 +171,9 @@ pub struct Installed {
 pub struct WinSystem;
 
 impl System for WinSystem {
+    fn stop_service_for_update(&mut self, name: &str) -> Result<bool> {
+        service::stop_for_update(name, Duration::from_secs(20))
+    }
     fn remove_service(&mut self, name: &str) -> Result<bool> {
         service::remove_service(name)
     }
@@ -267,17 +307,149 @@ fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// Copy `src` over `dst`. A `dst` that is in use (a running exe) is renamed aside first.
-fn copy_exe(src: &Path, dst: &Path) -> Result<()> {
-    if std::fs::copy(src, dst).is_ok() {
-        return Ok(());
+/// Every replacement is ready and flushed before the installed paths are touched.
+struct ProgramStage(PathBuf);
+
+impl ProgramStage {
+    fn new(dir: &Path, private: bool) -> Result<Self> {
+        let path = dir.join(format!(".tailpipe-update-{}", update::stage_suffix()?));
+        if private {
+            crate::acl::create_update_dir(&path)?;
+        } else {
+            fs::create_dir(&path)?;
+        }
+        Ok(Self(path))
     }
-    let mut old = dst.as_os_str().to_owned();
-    old.push(".old");
-    let old = PathBuf::from(old);
-    let _ = std::fs::remove_file(&old);
-    std::fs::rename(dst, &old).with_context(|| format!("replace {} (is it running?)", dst.display()))?;
-    std::fs::copy(src, dst).with_context(|| format!("copy {} to {}", src.display(), dst.display()))?;
+
+    fn copy(&self, source: &Path, name: &str, private: bool) -> Result<()> {
+        let destination = self.0.join(name);
+        let mut out =
+            if private { crate::acl::create_data_file(&destination)? } else { File::create_new(&destination)? };
+        let mut input = File::open(source).with_context(|| format!("open {}", source.display()))?;
+        std::io::copy(&mut input, &mut out).with_context(|| format!("copy {}", source.display()))?;
+        out.sync_all().with_context(|| format!("flush {}", destination.display()))
+    }
+}
+
+impl Drop for ProgramStage {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn install_lock(dir: &Path) -> Result<File> {
+    use windows_sys::Win32::Foundation::GENERIC_WRITE;
+    use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_OPEN_REPARSE_POINT};
+    OpenOptions::new()
+        .write(true)
+        .access_mode(GENERIC_WRITE | DELETE)
+        .share_mode(0)
+        .create_new(true)
+        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(dir.join(".tailpipe-install.lock"))
+        .with_context(|| format!("lock {} for installation", dir.display()))
+}
+
+pub(crate) fn protected_program_dir(dir: &Path, create: bool) -> Result<(File, File)> {
+    let parent = dir.parent().context("missing Program Files folder")?;
+    let parent = crate::acl::hold_program_path(parent, true)?;
+    if create {
+        match fs::create_dir(dir) {
+            Err(e) if e.kind() != ErrorKind::AlreadyExists => {
+                return Err(e).context("create the Tailpipe program folder");
+            }
+            _ => {}
+        }
+    }
+    Ok((parent, crate::acl::hold_program_path(dir, true)?))
+}
+
+pub(crate) fn install_cli_executable(source: &Path, layout: &Layout) -> Result<PathBuf> {
+    let _dirs = protected_program_dir(&layout.program_dir, true)?;
+    let _lock = install_lock(&layout.program_dir)?;
+    let stage = ProgramStage::new(&layout.program_dir, true)?;
+    let dst = layout.program_dir.join(CLI_EXE);
+    if same_file(source, &dst) {
+        crate::acl::hold_program_path(&dst, false)?;
+    } else {
+        stage.copy(source, CLI_EXE, true)?;
+        replace_programs(&stage, &layout.program_dir, &[CLI_EXE], publish_program)?;
+    }
+    Ok(dst)
+}
+
+fn publish_program(from: &Path, to: &Path) -> std::io::Result<()> {
+    fsio::retry_replace(to, || fsio::publish_new_file(from, to))
+}
+
+/// Save both originals before publishing the replacements. Restore the originals on failure.
+fn replace_programs(
+    stage: &ProgramStage,
+    program_dir: &Path,
+    names: &[&str],
+    publish: impl Fn(&Path, &Path) -> std::io::Result<()>,
+) -> Result<()> {
+    struct Program {
+        path: PathBuf,
+        staged: PathBuf,
+        backup: PathBuf,
+        moved: bool,
+        published: bool,
+    }
+    let mut programs: Vec<_> = names
+        .iter()
+        .map(|name| Program {
+            path: program_dir.join(name),
+            staged: stage.0.join(name),
+            backup: program_dir.join(format!("{name}.old")),
+            moved: false,
+            published: false,
+        })
+        .collect();
+    let result = (|| {
+        for p in &mut programs {
+            match fs::symlink_metadata(&p.path) {
+                Ok(md) => {
+                    ensure!(
+                        md.is_file() && md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+                        "refusing to replace {}",
+                        p.path.display()
+                    );
+                    fsio::replace_file_retrying(&p.path, &p.backup)
+                        .with_context(|| format!("save {}", p.path.display()))?;
+                    p.moved = true;
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(e).with_context(|| format!("read {}", p.path.display())),
+            }
+        }
+        for p in &mut programs {
+            publish(&p.staged, &p.path).with_context(|| format!("publish {}", p.path.display()))?;
+            p.published = true;
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        let mut recovery = Vec::new();
+        for p in programs.iter().rev() {
+            let restore = (|| -> std::io::Result<()> {
+                if p.published {
+                    publish_program(&p.path, &p.staged)?;
+                }
+                if p.moved {
+                    publish_program(&p.backup, &p.path)?;
+                }
+                Ok(())
+            })();
+            if let Err(e) = restore {
+                recovery.push(format!("{}: {e}", p.backup.display()));
+            }
+        }
+        if !recovery.is_empty() {
+            return Err(error).context(format!("rollback failed; check {}", recovery.join(", ")));
+        }
+        return Err(error);
+    }
     Ok(())
 }
 
@@ -306,42 +478,84 @@ fn dir_size_kb(dir: &Path) -> u32 {
 }
 
 pub fn run_install(plan: &Plan, layout: &Layout, sys: &mut dyn System) -> Result<Report> {
-    // 1. The old `tsft` service would hold the same port.
-    let mut report = Report { legacy_removed: sys.remove_service(LEGACY_SERVICE)?, notes: vec![] };
-    sys.firewall_delete(LEGACY_RULE);
-    if report.legacy_removed {
-        report.notes.push(format!("이전 `{LEGACY_SERVICE}` 서비스를 제거했습니다."));
-    }
-    // An update keeps the service as the machine has it, whatever the window thought.
-    let keep_service = plan.update && sys.service_installed(SERVICE_NAME)?;
-    // 2. A running service keeps its exe busy.
-    sys.stop_service(SERVICE_NAME)?;
-    // 2b. The service reads its config from here: only administrators may change it.
-    let keep = share_roots(&layout.config(), plan.share.as_ref().map(|s| s.root.as_str()));
-    let secured = sys.secure_dir(&layout.data_dir, &keep)?;
-    report.notes.extend(secured_notes(&layout.data_dir, &secured));
-    // 3. The programs.
-    std::fs::create_dir_all(&layout.program_dir).with_context(|| format!("create {}", layout.program_dir.display()))?;
-    for name in [GUI_EXE, CLI_EXE] {
+    run_install_from_source(plan, layout, sys, false)
+}
+
+fn run_install_from_source(plan: &Plan, layout: &Layout, sys: &mut dyn System, private: bool) -> Result<Report> {
+    fs::create_dir_all(&layout.program_dir).with_context(|| format!("create {}", layout.program_dir.display()))?;
+    let _lock = install_lock(&layout.program_dir)?;
+    let stage = ProgramStage::new(&layout.program_dir, private)?;
+    let mut names = Vec::new();
+    // Publish the GUI last so a new launch sees the matching CLI in place.
+    for name in [CLI_EXE, GUI_EXE] {
         let (src, dst) = (layout.source_dir.join(name), layout.program_dir.join(name));
-        let _ = std::fs::remove_file(dst.with_extension("exe.old"));
         if !src.is_file() {
             if name == GUI_EXE {
                 bail!("{} not found", src.display());
             }
             continue;
         }
-        if !same_file(&src, &dst) {
-            copy_exe(&src, &dst)?;
+        if same_file(&src, &dst) {
+            if private {
+                crate::acl::hold_program_path(&dst, false)?;
+            }
+        } else {
+            stage.copy(&src, name, private)?;
+            names.push(name);
         }
     }
-    // 4. The config.
+    install_prepared(plan, layout, sys, &stage, &names, env!("CARGO_PKG_VERSION"))
+}
+
+fn install_prepared(
+    plan: &Plan,
+    layout: &Layout,
+    sys: &mut dyn System,
+    stage: &ProgramStage,
+    names: &[&str],
+    version: &str,
+) -> Result<Report> {
+    // An update keeps the service as the machine has it, whatever the window thought.
+    let keep_service = plan.update && sys.service_installed(SERVICE_NAME)?;
+    let serve = if plan.update { keep_service } else { plan.share.is_some() };
     let config = layout.config();
-    if !(plan.update && config.exists()) {
-        // A config kept from an earlier install keeps what the setup screen does not ask about.
-        let base = Config::load(&config).unwrap_or_default();
-        sys.write_config(&config, render(&plan_config(plan, base))?.as_bytes())?;
+    if keep_service {
+        Config::load(&config)?;
     }
+    let mut report = Report::default();
+    let resume = if plan.update {
+        // Only the running service knows whether it has transfers in flight.
+        sys.stop_service_for_update(SERVICE_NAME)?
+    } else {
+        retire_legacy_service(sys, &mut report)?;
+        sys.stop_service(SERVICE_NAME)?;
+        false
+    };
+    let port = (|| {
+        // Finish the config preparation before committing either executable.
+        let keep = share_roots(&config, plan.share.as_ref().map(|s| s.root.as_str()));
+        let secured = sys.secure_dir(&layout.data_dir, &keep)?;
+        report.notes.extend(secured_notes(&layout.data_dir, &secured));
+        if !(plan.update && config.exists()) {
+            let base = Config::load(&config).unwrap_or_default();
+            sys.write_config(&config, render(&plan_config(plan, base))?.as_bytes())?;
+        }
+        let port = if serve { Some(Config::load(&config)?.port) } else { None };
+        if plan.update {
+            retire_legacy_service(sys, &mut report)?;
+        }
+        replace_programs(stage, &layout.program_dir, names, publish_program)?;
+        Ok(port)
+    })();
+    let port = match port {
+        Ok(port) => port,
+        Err(error) => {
+            if resume && let Err(e) = sys.start_service(SERVICE_NAME) {
+                return Err(error).context(format!("failed to restart the previous service: {e:#}"));
+            }
+            return Err(error);
+        }
+    };
     // 5. Shortcuts: not worth failing the install over.
     let exe = layout.exe();
     if let Err(e) = write_shortcut(&layout.start_menu_lnk, &exe) {
@@ -358,13 +572,14 @@ pub fn run_install(plan: &Plan, layout: &Layout, sys: &mut dyn System) -> Result
         report.notes.push(format!("바탕 화면 바로가기를 바꾸지 못했습니다: {e:#}"));
     }
     // 6. Installed apps.
-    let version = env!("CARGO_PKG_VERSION").to_string();
-    sys.register_uninstall(&UninstallInfo { exe: exe.clone(), version, size_kb: dir_size_kb(&layout.program_dir) })?;
+    sys.register_uninstall(&UninstallInfo {
+        exe: exe.clone(),
+        version: version.into(),
+        size_kb: dir_size_kb(&layout.program_dir),
+    })?;
     // 7. The service serves the shared folder. An update leaves it as it was: reinstalled and
     //    started if it exists, absent if it is absent.
-    let serve = if plan.update { keep_service } else { plan.share.is_some() };
-    if serve {
-        let port = Config::load(&config)?.port;
+    if let Some(port) = port {
         sys.install_service(&exe, &config)?;
         if let Err(e) = sys.firewall_add(&exe, port) {
             report.notes.push(format!("{FIREWALL_NOTE}: {e:#}"));
@@ -375,6 +590,46 @@ pub fn run_install(plan: &Plan, layout: &Layout, sys: &mut dyn System) -> Result
         sys.firewall_delete(FIREWALL_RULE);
     }
     Ok(report)
+}
+
+fn retire_legacy_service(sys: &mut dyn System, report: &mut Report) -> Result<()> {
+    report.legacy_removed = sys.remove_service(LEGACY_SERVICE)?;
+    sys.firewall_delete(LEGACY_RULE);
+    if report.legacy_removed {
+        report.notes.push(format!("이전 `{LEGACY_SERVICE}` 서비스를 제거했습니다."));
+    }
+    Ok(())
+}
+
+/// A CLI installation imports its selected config once. LocalSystem subsequently opens only
+/// the protected machine copy, even if the original was in a user's Downloads directory.
+fn import_service_config(source: &Path, layout: &Layout, sys: &mut dyn System) -> Result<(Config, Vec<String>)> {
+    let selected = Config::load(source)?;
+    if selected.server.root.trim().is_empty() {
+        bail!("set server.root in {} before installing the service", source.display());
+    }
+    let config = layout.config();
+    let selected_machine_config = same_file(source, &config);
+    let mut keep = share_roots(&config, [selected.server.root.as_str()]);
+    keep.push(source.to_path_buf());
+    let secured = sys.secure_dir(&layout.data_dir, &keep)?;
+    let notes = secured_notes(&layout.data_dir, &secured);
+    if selected_machine_config {
+        // Security repair can quarantine the original machine file. Read the protected path again.
+        let secured_config = Config::load(&config)?;
+        ensure!(!secured_config.server.root.trim().is_empty(), "set server.root in {}", config.display());
+        return Ok((secured_config, notes));
+    }
+    sys.write_config(&config, render(&selected)?.as_bytes())?;
+    Ok((selected, notes))
+}
+
+pub fn prepare_cli_service(source_config: &Path) -> Result<(PathBuf, PathBuf, Config, Vec<String>)> {
+    anyhow::ensure!(crate::elevate::is_elevated(), "service install requires administrator rights");
+    let layout = Layout::for_update()?;
+    let (cfg, notes) = import_service_config(source_config, &layout, &mut WinSystem)?;
+    let executable = install_cli_executable(&std::env::current_exe()?, &layout)?;
+    Ok((executable, layout.config(), cfg, notes))
 }
 
 /// The files of the data folder that the installer and the service own.
@@ -400,13 +655,23 @@ pub fn run_uninstall(layout: &Layout, sys: &mut dyn System, delete_config: bool)
     sys.firewall_delete(FIREWALL_RULE);
     remove_if_present(&layout.start_menu_lnk)?;
     remove_if_present(&layout.desktop_lnk)?;
-    let kept_data = delete_config && clean_folder(&layout.data_dir, &DATA_FILES, false)?.kept;
-    let program = clean_folder(&layout.program_dir, &PROGRAM_FILES, true)?;
+    let kept_data = delete_config && clean_folder(&layout.data_dir, InstallFolder::Data)?.kept;
+    let program = clean_folder(&layout.program_dir, InstallFolder::Program)?;
     sys.unregister_uninstall()?;
     Ok(UninstallReport { kept_data, program })
 }
 
-fn clean_folder(dir: &Path, artifacts: &[&'static str], defer_busy: bool) -> Result<FolderCleanup> {
+#[derive(Clone, Copy)]
+enum InstallFolder {
+    Data,
+    Program,
+}
+
+fn clean_folder(dir: &Path, folder: InstallFolder) -> Result<FolderCleanup> {
+    let artifacts: &[&str] = match folder {
+        InstallFolder::Data => &DATA_FILES,
+        InstallFolder::Program => &PROGRAM_FILES,
+    };
     let mut cleanup = FolderCleanup::default();
     let held = match crate::acl::hold_plain_dir(dir) {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(cleanup),
@@ -420,10 +685,11 @@ fn clean_folder(dir: &Path, artifacts: &[&'static str], defer_busy: bool) -> Res
         let entry = entry?;
         let file_name = entry.file_name();
         let name = artifacts.iter().copied().find(|n| file_name.eq_ignore_ascii_case(n));
-        let Some(name) = name else {
+        let temp_config = matches!(folder, InstallFolder::Data) && config::is_temp_config_name(&file_name);
+        if name.is_none() && !temp_config {
             cleanup.kept = true;
             continue;
-        };
+        }
         let p = entry.path();
         let md = match std::fs::symlink_metadata(&p) {
             Err(e) if e.kind() == ErrorKind::NotFound => continue,
@@ -436,7 +702,9 @@ fn clean_folder(dir: &Path, artifacts: &[&'static str], defer_busy: bool) -> Res
         match std::fs::remove_file(&p) {
             Ok(()) => {}
             Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(e) if defer_busy && matches!(e.raw_os_error(), Some(5 | 32 | 33)) => cleanup.waiting.push(name),
+            Err(e) if matches!(folder, InstallFolder::Program) && matches!(e.raw_os_error(), Some(5 | 32 | 33)) => {
+                cleanup.waiting.push(name.expect("program artifacts have fixed names"));
+            }
             Err(e) => return Err(e).with_context(|| format!("remove {}", p.display())),
         }
     }
@@ -507,6 +775,109 @@ pub fn installed() -> Option<Installed> {
 }
 
 pub use crate::update::version_newer;
+
+fn open_update_source(dir: &Path) -> Result<Vec<File>> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+    ensure!(
+        dir.is_absolute()
+            && matches!(dir.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))),
+        "expected a local update folder"
+    );
+    ensure!(!dir.components().any(|c| c == Component::ParentDir), "invalid update folder");
+    let mut ancestors: Vec<_> = dir.ancestors().collect();
+    ancestors.reverse();
+    let drive: Vec<_> = ancestors[0].as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    // SAFETY: `drive` is a NUL-terminated absolute drive root. 3 is DRIVE_FIXED.
+    ensure!(unsafe { GetDriveTypeW(drive.as_ptr()) } == 3, "expected a local disk for the downloaded update");
+    ancestors
+        .into_iter()
+        .map(|path| {
+            crate::acl::hold_update_source_dir(path)
+                .with_context(|| format!("open {}", path.display()))?
+                .with_context(|| format!("invalid update folder {}", path.display()))
+        })
+        .collect()
+}
+
+fn open_update_file(dir: &Path, name: &str) -> Result<File> {
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ};
+    let path = dir.join(name);
+    let file = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&path)
+        .with_context(|| format!("open {}", path.display()))?;
+    let md = file.metadata()?;
+    ensure!(
+        md.is_file() && md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+        "invalid update file {}",
+        path.display()
+    );
+    Ok(file)
+}
+
+fn verify_staged_update(
+    source: &Path,
+    stage: &ProgramStage,
+    key: &[u8; 32],
+    current: &str,
+    create: impl Fn(&Path) -> std::io::Result<File>,
+) -> Result<String> {
+    let read_small = |name| -> Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        open_update_file(source, name)?.take(update::MAX_MANIFEST + 1).read_to_end(&mut bytes)?;
+        ensure!(bytes.len() as u64 <= update::MAX_MANIFEST, "{name} is too large");
+        Ok(bytes)
+    };
+    let manifest = read_small(update::MANIFEST)?;
+    let signature = read_small(update::SIGNATURE)?;
+    let manifest = update::verify(key, &manifest, std::str::from_utf8(&signature)?)?;
+    ensure!(
+        version_newer(&manifest.version, current),
+        "the signed update is already installed or older than {current}"
+    );
+    ensure!(manifest.files.len() == update::FILES.len(), "the signed update must include both executables");
+    for f in &manifest.files {
+        let input = open_update_file(source, &f.name)?;
+        let path = stage.0.join(&f.name);
+        let mut out = create(&path).with_context(|| format!("stage {}", f.name))?;
+        let bytes = std::io::copy(&mut input.take(f.size + 1), &mut out)?;
+        ensure!(bytes == f.size, "{} does not match its signed size", f.name);
+        out.sync_all()?;
+        drop(out);
+        let mut hash = Sha256::new();
+        let bytes = std::io::copy(&mut File::open(path)?, &mut hash)?;
+        ensure!(
+            bytes == f.size && hex::encode(hash.finalize()) == f.sha256,
+            "{} does not match its signed SHA-256",
+            f.name
+        );
+    }
+    Ok(manifest.version)
+}
+
+fn run_signed_update(source: &Path) -> Result<Report> {
+    ensure!(crate::elevate::is_elevated(), "업데이트하려면 관리자 권한이 필요합니다.");
+    let layout = Layout::for_update()?;
+    let _dirs = protected_program_dir(&layout.program_dir, false)?;
+    let exe = layout.exe();
+    let installed_exe = crate::acl::hold_program_path(&exe, false)?;
+    ensure!(same_file(&std::env::current_exe()?, &exe), "업데이트는 설치된 Tailpipe에서 실행해야 합니다.");
+    let _lock = install_lock(&layout.program_dir)?;
+    let source_dirs = open_update_source(source)?;
+    let stage = ProgramStage::new(&layout.program_dir, true)?;
+    let build = env!("CARGO_PKG_VERSION");
+    let current = installed()
+        .filter(|i| same_file(&i.exe, &exe) && version_newer(&i.version, build))
+        .map_or_else(|| build.into(), |i| i.version);
+    let version = verify_staged_update(source, &stage, &update::RELEASE_KEY, &current, crate::acl::create_data_file)?;
+    drop(source_dirs);
+    let plan = crate::gui::setup::update_plan(&layout.config(), &layout.desktop_lnk).map_err(|e| anyhow!(e))?;
+    drop(installed_exe);
+    install_prepared(&plan, &layout, &mut WinSystem, &stage, &[CLI_EXE, GUI_EXE], &version)
+}
 
 /// `<input>.result.json`: where `admin` commands leave their [`AdminResult`].
 pub fn result_path(input: &Path) -> PathBuf {
@@ -650,11 +1021,29 @@ fn take_input(path: &Path) -> Result<String> {
 /// `install` and `apply-config` leave an [`AdminResult`] at [`result_path`] of their input.
 pub fn admin_main(args: &[String]) -> i32 {
     match args.first().map(String::as_str) {
+        Some("update") => {
+            let Some(source) = flag(args, "--staging").map(PathBuf::from) else { return 2 };
+            match run_signed_update(&source) {
+                Ok(report) => {
+                    if !report.notes.is_empty() {
+                        show_message("Tailpipe 업데이트", &report.notes.join("\n\n"));
+                    }
+                    0
+                }
+                Err(e) => {
+                    show_message("Tailpipe 업데이트", &format!("업데이트하지 못했습니다.\n\n{e:#}"));
+                    1
+                }
+            }
+        }
         Some("install") => {
             let Some(plan_path) = flag(args, "--plan").map(PathBuf::from) else { return 2 };
             let res = (|| {
                 let plan: Plan = serde_json::from_str(&take_input(&plan_path)?)?;
-                Ok(run_install(&plan, &Layout::system(), &mut WinSystem)?.notes)
+                let mut layout = Layout::for_update()?;
+                layout.source_dir = config::exe_dir().context("find the installer's folder")?;
+                let _dirs = protected_program_dir(&layout.program_dir, true)?;
+                Ok(run_install_from_source(&plan, &layout, &mut WinSystem, true)?.notes)
             })();
             write_result(&plan_path, res)
         }
@@ -713,6 +1102,7 @@ mod tests {
         /// What `service_installed(tailpipe)` answers.
         service_exists: bool,
         firewall_fails: bool,
+        securing_fails: bool,
         /// What `secure_dir` answers (`None` = `Ready`).
         secured: Option<Secured>,
         /// The `keep` paths of the last `secure_dir`.
@@ -720,9 +1110,14 @@ mod tests {
     }
 
     impl System for FakeSystem {
+        fn stop_service_for_update(&mut self, name: &str) -> Result<bool> {
+            self.calls.push(format!("stop_service_for_update({name})"));
+            Ok(self.service.is_some())
+        }
         fn secure_dir(&mut self, dir: &Path, keep: &[PathBuf]) -> Result<Secured> {
             let had_config = dir.join(config::FILE_NAME).exists();
             self.calls.push(format!("secure_dir(config={had_config})"));
+            ensure!(!self.securing_fails, "could not secure the config folder");
             self.keep = keep.to_vec();
             std::fs::create_dir_all(dir)?;
             Ok(self.secured.clone().unwrap_or(Secured::Ready))
@@ -778,6 +1173,116 @@ mod tests {
         std::fs::write(src.join("tailpipe-cli.exe"), b"MZ cli").unwrap();
         let l = Layout::under(&root, &src);
         (root, l)
+    }
+
+    #[test]
+    fn signed_update_verifies_the_pair_before_installing() {
+        let (root, layout) = setup("signed-update");
+        let mut sys = FakeSystem::default();
+        let p = plan(&generate_psk(), None, false, false);
+        run_install(&p, &layout, &mut sys).unwrap();
+        let update_plan = Plan { update: true, ..p };
+        let signed = ed25519_dalek::SigningKey::from_bytes(&[17; 32]);
+        let unrelated = ed25519_dalek::SigningKey::from_bytes(&[18; 32]);
+        let (gui, cli) = (layout.source_dir.join(GUI_EXE), layout.source_dir.join(CLI_EXE));
+        fs::write(&gui, b"new gui").unwrap();
+        fs::write(&cli, b"new cli").unwrap();
+        let release = update::Manifest::for_files("99.0.0", &[gui.clone(), cli.clone()]).unwrap().to_bytes();
+        fs::write(layout.source_dir.join(update::MANIFEST), &release).unwrap();
+        let signature = layout.source_dir.join(update::SIGNATURE);
+        let _source_dirs = open_update_source(&layout.source_dir).unwrap();
+        let verify = |stage: &ProgramStage, baseline| {
+            verify_staged_update(&layout.source_dir, stage, &signed.verifying_key().to_bytes(), baseline, |p| {
+                File::create_new(p)
+            })
+        };
+        {
+            let stage = ProgramStage::new(&layout.program_dir, false).unwrap();
+            fs::write(&signature, update::sign(&unrelated, &release)).unwrap();
+            assert!(format!("{:#}", verify(&stage, "0.1.0").unwrap_err()).contains("signature"));
+            assert_eq!(fs::read_dir(&stage.0).unwrap().count(), 0);
+        }
+        fs::write(&signature, update::sign(&signed, &release)).unwrap();
+        for (path, original) in [(&gui, b"new gui"), (&cli, b"new cli")] {
+            let stage = ProgramStage::new(&layout.program_dir, false).unwrap();
+            fs::write(path, b"changed").unwrap();
+            assert!(format!("{:#}", verify(&stage, "0.1.0").unwrap_err()).contains("SHA-256"));
+            fs::write(path, original).unwrap();
+        }
+        let stage = ProgramStage::new(&layout.program_dir, false).unwrap();
+        assert!(verify(&stage, "99.0.0").is_err());
+        assert_eq!(fs::read(layout.exe()).unwrap(), b"MZ gui");
+        assert_eq!(fs::read(layout.program_dir.join(CLI_EXE)).unwrap(), b"MZ cli");
+        let version = verify(&stage, "99.0.0-rc.1").unwrap();
+        // Installation consumes only the verified copies.
+        fs::write(&cli, b"late change").unwrap();
+        install_prepared(&update_plan, &layout, &mut sys, &stage, &[CLI_EXE, GUI_EXE], &version).unwrap();
+        assert_eq!(fs::read(layout.exe()).unwrap(), b"new gui");
+        assert_eq!(fs::read(layout.program_dir.join(CLI_EXE)).unwrap(), b"new cli");
+        assert_eq!(sys.uninstall.unwrap().version, "99.0.0");
+        drop((stage, _source_dirs));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn installer_rolls_back_the_pair_when_second_publication_fails() {
+        let (root, layout) = setup("rollback-pair");
+        let p = plan(&generate_psk(), None, false, false);
+        run_install(&p, &layout, &mut FakeSystem::default()).unwrap();
+        let stage = ProgramStage::new(&layout.program_dir, false).unwrap();
+        fs::write(stage.0.join(CLI_EXE), b"new cli").unwrap();
+        let calls = std::cell::RefCell::new(Vec::new());
+        let err = replace_programs(&stage, &layout.program_dir, &[CLI_EXE, GUI_EXE], |from, to| {
+            calls.borrow_mut().push(to.file_name().unwrap().to_owned());
+            publish_program(from, to)
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains(GUI_EXE));
+        assert_eq!(*calls.borrow(), [CLI_EXE, GUI_EXE]);
+        assert_eq!(fs::read(layout.exe()).unwrap(), b"MZ gui");
+        assert_eq!(fs::read(layout.program_dir.join(CLI_EXE)).unwrap(), b"MZ cli");
+        assert!(!layout.program_dir.join("tailpipe.exe.old").exists());
+        assert!(!layout.program_dir.join("tailpipe-cli.exe.old").exists());
+        drop(stage);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn update_source_reader_pins_the_directory_name() {
+        let (root, layout) = setup("pin-source");
+        let new_path = root.join("renamed");
+        let source_dirs = open_update_source(&layout.source_dir).unwrap();
+        let error = fs::rename(&layout.source_dir, &new_path).unwrap_err();
+        assert!(matches!(error.raw_os_error(), Some(5 | 32)), "{error}");
+        drop(source_dirs);
+        fs::rename(&layout.source_dir, &new_path).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn failed_update_resumes_only_the_service_it_stopped() {
+        let (root, layout) = setup("update-resume");
+        let p = plan(&generate_psk(), share(), false, false);
+        let mut sys = FakeSystem::default();
+        run_install(&p, &layout, &mut sys).unwrap();
+        fs::write(layout.source_dir.join(GUI_EXE), b"new gui").unwrap();
+        fs::write(layout.source_dir.join(CLI_EXE), b"new cli").unwrap();
+        let p = Plan { update: true, ..p };
+        sys.service_exists = true;
+        sys.securing_fails = true;
+        sys.calls.clear();
+        assert!(run_install(&p, &layout, &mut sys).is_err());
+        assert_eq!(
+            sys.calls,
+            ["stop_service_for_update(tailpipe)", "secure_dir(config=true)", "start_service(tailpipe)"]
+        );
+        sys.calls.clear();
+        sys.service = None;
+        assert!(run_install(&p, &layout, &mut sys).is_err());
+        assert_eq!(sys.calls, ["stop_service_for_update(tailpipe)", "secure_dir(config=true)"]);
+        assert_eq!(fs::read(layout.exe()).unwrap(), b"MZ gui");
+        assert_eq!(fs::read(layout.program_dir.join(CLI_EXE)).unwrap(), b"MZ cli");
+        fs::remove_dir_all(root).unwrap();
     }
 
     fn plan(psk: &str, share: Option<Share>, desktop: bool, update: bool) -> Plan {
@@ -968,6 +1473,24 @@ mod tests {
 
     /// The shared folder may live inside the data folder: deleting the settings keeps it.
     #[test]
+    fn cli_service_imports_a_protected_machine_copy() {
+        let (root, layout) = setup("cli-service-import");
+        let source = layout.source_dir.join("custom.toml");
+        let mut sys = FakeSystem::default();
+        let key = generate_psk();
+        let cfg = plan_config(&plan(&key, share(), false, false), Config::default());
+        std::fs::write(&source, render(&cfg).unwrap()).unwrap();
+        let (imported, _) = import_service_config(&source, &layout, &mut sys).unwrap();
+        assert_eq!(imported.psk, key);
+        assert!(sys.keep.contains(&PathBuf::from(&cfg.server.root)));
+        std::fs::write(&source, "invalid").unwrap();
+        assert_eq!(Config::load(&layout.config()).unwrap().psk, key);
+        let (kept, _) = import_service_config(&layout.config(), &layout, &mut sys).unwrap();
+        assert_eq!(kept.psk, key);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn deleting_the_settings_keeps_shared_files() {
         let (root, l) = setup("uninstall-share");
         let mut sys = FakeSystem::default();
@@ -976,7 +1499,13 @@ mod tests {
         std::fs::create_dir_all(&shared).unwrap();
         std::fs::write(shared.join("doc.txt"), b"mine").unwrap();
         std::fs::write(l.data_dir.join("tailpipe.log"), b"log").unwrap();
+        let abandoned = l.data_dir.join(".tailpipe-config-0123456789abcdef0123456789abcdef.tmp");
+        let personal = l.data_dir.join(".tailpipe-config-notes.tmp");
+        std::fs::write(&abandoned, b"temporary config").unwrap();
+        std::fs::write(&personal, b"personal").unwrap();
         assert!(run_uninstall(&l, &mut sys, true).unwrap().kept_data);
+        assert!(!abandoned.exists());
+        assert_eq!(std::fs::read(personal).unwrap(), b"personal");
         assert_eq!(std::fs::read(shared.join("doc.txt")).unwrap(), b"mine");
         assert!(!config_file(&l).exists() && !l.data_dir.join("tailpipe.log").exists());
         let _ = std::fs::remove_dir_all(&root);

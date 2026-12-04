@@ -2,6 +2,7 @@
 //! to the tuning store (auto-tune spec §3, §7).
 
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
@@ -10,7 +11,7 @@ use crossbeam_channel::{Receiver, TryRecvError, bounded};
 
 use crate::abort::Abort;
 use crate::config::Config;
-use crate::tune::{Profile, Store};
+use crate::tune::{Profile, Store, host_key};
 
 /// Steps `bench::network` reports (upload 1/4 streams, download 1/4 streams).
 pub const STEPS: u32 = 4;
@@ -64,16 +65,17 @@ impl Measurer {
     }
 
     pub fn state(&self, host: &str) -> RowState {
+        let host = host_key(host);
         match &self.job {
             Some(j) if j.host == host && j.preempted => RowState::Stopped(PREEMPTED.into()),
             Some(j) if j.host == host => RowState::Running(j.step.load(Relaxed)),
-            _ => self.ended.get(host).cloned().unwrap_or(RowState::Idle),
+            _ => self.ended.get(&host).cloned().unwrap_or(RowState::Idle),
         }
     }
 
     /// Show `e` as `host`'s last failure (pictures and tests).
     pub fn set_error(&mut self, host: &str, e: String) {
-        self.ended.insert(host.to_string(), RowState::Failed(e));
+        self.ended.insert(host_key(host), RowState::Failed(e));
     }
 
     /// Measure `host` with `cfg` and save the result to `store`. `wake` repaints the window.
@@ -85,11 +87,12 @@ impl Measurer {
     /// [`Measurer::start`] with `run` doing the measuring (tests).
     fn start_with<F>(&mut self, host: String, store: Option<PathBuf>, wake: Arc<dyn Fn() + Send + Sync>, run: F)
     where
-        F: FnOnce(&Abort, &dyn Fn(u32)) -> Result<Profile, String> + Send + 'static,
+        F: FnOnce(&Abort, &dyn Fn(u32)) -> Result<(Profile, IpAddr), String> + Send + 'static,
     {
         if self.job.is_some() {
             return;
         }
+        let host = host_key(&host);
         self.ended.remove(&host);
         let (tx, rx) = bounded(1);
         let (step, abort) = (Arc::new(AtomicU32::new(0)), Abort::new());
@@ -110,12 +113,11 @@ impl Measurer {
                 Ok(Err(_)) => Err("측정 중 내부 오류가 났습니다.".to_string()),
                 Err(e) => Err(format!("측정을 시작하지 못했습니다: {e}")),
             };
-            let res = res.and_then(|p| match &store {
+            let res = res.and_then(|(p, ip)| match &store {
                 // Stopped (a transfer started, the window closed): whatever was measured is
                 // not trusted, so nothing is saved.
                 _ if ab2.is_set() => Err("측정을 멈췄습니다.".to_string()),
-                // Keyed by the host string transfers use (the device's address).
-                Some(path) => Store::open(path).put(&key, &p).map(|()| p).map_err(|e| {
+                Some(path) => Store::open(path).put_for_peer(&key, ip, &p).map(|()| p).map_err(|e| {
                     log::warn!("save the measurement to {}: {e:#}", path.display());
                     format!("측정 결과를 저장하지 못했습니다: {}", super::fmt::error(&e))
                 }),
@@ -170,18 +172,21 @@ impl Measurer {
     }
 }
 
-fn measure(cfg: &Config, host: &str, ab: &Abort, progress: &dyn Fn(u32)) -> Result<Profile, String> {
+fn measure(cfg: &Config, host: &str, ab: &Abort, progress: &dyn Fn(u32)) -> Result<(Profile, IpAddr), String> {
     let cpu = crate::tune::cpu_bench();
     if ab.is_set() {
         return Err("측정을 멈췄습니다.".into());
     }
-    let net = crate::bench::network(cfg, host, ab, progress).map_err(|e| super::fmt::error(&e))?;
-    Ok(Profile {
-        measured_at: chrono::Utc::now().timestamp(),
-        version: env!("CARGO_PKG_VERSION").to_string(),
-        net,
-        cpu,
-    })
+    let (net, ip) = crate::bench::network_with_peer(cfg, host, ab, progress).map_err(|e| super::fmt::error(&e))?;
+    Ok((
+        Profile {
+            measured_at: chrono::Utc::now().timestamp(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            net,
+            cpu,
+        },
+        ip,
+    ))
 }
 
 #[cfg(test)]
@@ -198,13 +203,14 @@ mod tests {
     }
 
     /// A profile with nothing measured.
-    fn blank() -> Profile {
-        Profile {
+    fn blank() -> (Profile, IpAddr) {
+        let p = Profile {
             measured_at: 1_780_000_000,
             version: "0.4.0".into(),
             net: Default::default(),
             cpu: Default::default(),
-        }
+        };
+        (p, "100.64.0.2".parse().unwrap())
     }
 
     fn scratch(name: &str) -> PathBuf {

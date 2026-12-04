@@ -1,6 +1,6 @@
 //! The window: state, top bar, the two views, the transfer queue and the dialogs.
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock, Weak};
 use std::time::{Duration, Instant};
@@ -29,7 +29,7 @@ use super::theme::{self, Palette};
 use super::tree::{LoadReq, Mods, NodeIcon, NodePath, PathStyle, RootSpec, TreeModel};
 use super::updater::{Outcome, Updater};
 use crate::config::Config;
-use crate::tune::Profile;
+use crate::tune::StoreFile;
 
 pub(super) const LOCAL_TREE: u32 = 1;
 pub(super) const LOCAL_TREE_ID: &str = "local-tree";
@@ -229,7 +229,7 @@ pub struct App {
     /// Where measurements are kept (`None`: nowhere, tests).
     pub(super) tuning_store: Option<PathBuf>,
     /// The stored measurements, by host.
-    pub(super) profiles: BTreeMap<String, Profile>,
+    pub(super) profiles: StoreFile,
 }
 
 impl App {
@@ -337,7 +337,7 @@ impl App {
             cpu: CpuMeter::default(),
             measurer: Measurer::default(),
             tuning_store: None,
-            profiles: BTreeMap::new(),
+            profiles: StoreFile::default(),
         };
         if p.fetch_devices {
             app.refresh_devices();
@@ -841,7 +841,7 @@ impl App {
     /// This window is the installed copy: clear old downloads and look for updates.
     pub fn start_update_checks(&self, ctx: &egui::Context) {
         if let Some(root) = crate::update::staging_root() {
-            crate::update::clean_staging(&root, None);
+            crate::update::Staging::clean_abandoned(&root);
         }
         self.updater.start_checks(ctx);
     }
@@ -861,15 +861,14 @@ impl App {
             None => {}
         }
         if self.updater.ready_to_restart(busy) {
-            let exe = crate::install::Layout::system().exe();
-            match std::process::Command::new(&exe).spawn() {
-                Ok(_) => {
+            match super::updater::schedule_restart() {
+                Ok(()) => {
                     self.updater.restarted();
                     self.allow_close = true;
                     ctx.send_viewport_cmd(ViewportCommand::Close);
                 }
                 Err(e) => {
-                    log::warn!("start {}: {e}", exe.display());
+                    log::warn!("schedule update restart: {e:#}");
                     let msg = self.updater.restart_failed(&e.to_string());
                     self.tell(msg);
                 }
@@ -902,12 +901,15 @@ impl App {
         let now = Instant::now();
         // The queue is read only when a sample is due, not every frame.
         if self.history.due(now) {
-            let live = if self.preview.is_none() { self.queue.live_stats() } else { Vec::new() };
-            let feed: Vec<_> = live.iter().map(|(id, spec, s)| (*id, spec.dir == Direction::Push, *s)).collect();
-            self.history.update(now, &feed);
+            let live = if self.preview.is_none() {
+                self.queue.sample_history(&mut self.history, now)
+            } else {
+                self.history.update(now, &[]);
+                Vec::new()
+            };
             self.status_rows = status_window::rows(&live, &self.history);
         }
-        if !self.status_rows.is_empty() {
+        if !self.status_rows.is_empty() || self.queue.has_final_counters() {
             ctx.request_repaint_after(Duration::from_secs(1));
         }
         if !self.status_open {
@@ -915,10 +917,14 @@ impl App {
         }
         let cpu = self.cpu.sample(now);
         let rows = &self.status_rows;
-        let builder = egui::ViewportBuilder::default()
+        let mut builder = egui::ViewportBuilder::default()
             .with_title(status_window::TITLE)
             .with_inner_size(status_window::SIZE)
             .with_min_inner_size([520.0, 320.0]);
+        static ICON: std::sync::OnceLock<Option<Arc<egui::IconData>>> = std::sync::OnceLock::new();
+        if let Some(icon) = ICON.get_or_init(|| super::window_icon().ok().map(Arc::new)) {
+            builder = builder.with_icon(icon.clone());
+        }
         let hist = &self.history;
         let close = ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("status"), builder, |ui, _class| {
             egui::CentralPanel::no_frame().show(ui, |ui| status_window::show(ui, pal, hist, rows, cpu));

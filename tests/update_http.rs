@@ -209,8 +209,6 @@ fn download_writes_verified_files() {
     let files = exes();
     let m = s.release(&k, "9.9.9", &files);
     let dir = temp_dir("ok").join("9.9.9");
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("stale.part"), b"old").unwrap();
     let (r, seen) = fetch(&s.source(&k), &m, &dir, &AtomicBool::new(false));
     assert_eq!(r.unwrap(), dir.join("tailpipe.exe"));
     for (name, bytes) in &files {
@@ -219,11 +217,29 @@ fn download_writes_verified_files() {
     let mut names: Vec<_> =
         std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
     names.sort();
-    assert_eq!(names, ["tailpipe-cli.exe", "tailpipe.exe"]);
+    assert_eq!(names, ["tailpipe-cli.exe", MANIFEST, SIGNATURE, "tailpipe.exe"]);
+    let bytes = std::fs::read(dir.join(MANIFEST)).unwrap();
+    let signature = std::fs::read_to_string(dir.join(SIGNATURE)).unwrap();
+    assert_eq!(update::verify(&k.verifying_key().to_bytes(), &bytes, &signature).unwrap(), m);
     let total: u64 = files.iter().map(|(_, b)| b.len() as u64).sum();
     assert_eq!(seen.last(), Some(&(total, total)));
     assert!(seen.windows(2).all(|w| w[0].0 <= w[1].0));
     let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+}
+
+#[test]
+fn download_preserves_an_existing_directory() {
+    let s = Server::start();
+    let k = key(1);
+    let m = s.release(&k, "9.9.9", &exes());
+    let root = temp_dir("existing");
+    let dir = root.join("9.9.9");
+    std::fs::create_dir(&dir).unwrap();
+    let part = dir.join("tailpipe.exe.part");
+    std::fs::write(&part, b"another download").unwrap();
+    assert!(fetch(&s.source(&k), &m, &dir, &AtomicBool::new(false)).0.is_err());
+    assert_eq!(std::fs::read(part).unwrap(), b"another download");
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

@@ -7,6 +7,70 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const FADVISE_THRESHOLD: u64 = 64 << 20;
 
+/// Whether a filesystem entry represents another path. Inspect the final component
+/// without following it so storage features such as Cloud Files remain accessible.
+pub(crate) fn metadata_redirects(path: &Path, md: &Metadata) -> io::Result<bool> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_READ_ATTRIBUTES,
+        };
+        if md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+            return Ok(false);
+        }
+        let file = OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        handle_redirects(&file, &file.metadata()?)
+    }
+    #[cfg(unix)]
+    {
+        let _ = path;
+        Ok(md.file_type().is_symlink())
+    }
+}
+
+pub(crate) fn handle_redirects(file: &File, md: &Metadata) -> io::Result<bool> {
+    #[cfg(windows)]
+    {
+        use std::{mem, os::windows::fs::MetadataExt, os::windows::io::AsRawHandle};
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FileAttributeTagInfo, GetFileInformationByHandleEx,
+        };
+        if md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+            return Ok(false);
+        }
+        let mut info = mem::MaybeUninit::<FILE_ATTRIBUTE_TAG_INFO>::uninit();
+        // SAFETY: the output buffer is valid for the stated size and initialized on success.
+        unsafe {
+            if GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FileAttributeTagInfo,
+                info.as_mut_ptr().cast(),
+                mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+            ) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            let info = info.assume_init();
+            Ok(info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 && name_surrogate(info.ReparseTag))
+        }
+    }
+    #[cfg(unix)]
+    {
+        let _ = file;
+        Ok(md.file_type().is_symlink())
+    }
+}
+
+#[cfg(windows)]
+fn name_surrogate(tag: u32) -> bool {
+    tag & 0x2000_0000 != 0 // IsReparseTagNameSurrogate
+}
+
 /// Open a source file for sequential reading.
 /// Windows: `FILE_FLAG_SEQUENTIAL_SCAN`. Linux: `O_NOATIME` (fallback without on EPERM) and
 /// `POSIX_FADV_SEQUENTIAL` for files >= 64 MiB.
@@ -249,6 +313,17 @@ pub fn remove_if_exists(path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn reparse_tags_distinguish_redirects_from_storage_features() {
+        assert!(name_surrogate(0xA000_000C)); // SYMLINK
+        assert!(name_surrogate(0xA000_0003)); // MOUNT_POINT
+        assert!(!name_surrogate(0x9000_001A)); // CLOUD
+        assert!(!name_surrogate(0x9000_F01A)); // CLOUD_F
+        assert!(!name_surrogate(0x8000_0017)); // WOF
+        assert!(!name_surrogate(0x8000_0013)); // DEDUP
+    }
 
     #[test]
     fn time_roundtrip() {

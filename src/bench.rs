@@ -7,7 +7,7 @@ use anyhow::{Result, anyhow, bail, ensure};
 use crossbeam_channel::select;
 use serde::{Deserialize, Serialize};
 use std::io::{ErrorKind, Read, Write};
-use std::net::TcpStream;
+use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -60,6 +60,12 @@ impl DirResult {
     }
 }
 
+impl RunResult {
+    pub(crate) fn valid_rate(&self) -> bool {
+        self.bytes_per_sec.is_finite() && self.bytes_per_sec > 0.0
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 pub struct NetProfile {
     pub up: DirResult,
@@ -103,11 +109,29 @@ const BUF: usize = 256 << 10;
 const CLOSE_LINGER: Duration = Duration::from_secs(2);
 /// After SESSION_FINISH, how long the server gets to close the data streams itself.
 const FINISH_WAIT: Duration = Duration::from_secs(1);
+/// A shorter interval is too sensitive to report timing or a late warm-up sample.
+const MIN_SAMPLE_TIME: Duration = Duration::from_millis(250);
 
 /// One BENCH session: `streams` data connections in `dir` for `time`.
 pub fn run(cfg: &Config, host: &str, dir: Dir, streams: u8, time: Duration, ab: &Abort) -> Result<RunResult> {
+    if ab.is_set() {
+        return Err(ab.err());
+    }
+    run_at(cfg, host, client::peer_address(cfg, host)?, dir, streams, time, ab)
+}
+
+fn run_at(
+    cfg: &Config,
+    host: &str,
+    addr: SocketAddr,
+    dir: Dir,
+    streams: u8,
+    time: Duration,
+    ab: &Abort,
+) -> Result<RunResult> {
     ensure!((1..=8).contains(&streams), "a measurement uses 1 to 8 streams, not {streams}");
     ensure!(time < SERVER_LIMIT, "a measurement lasts less than {} s", SERVER_LIMIT.as_secs());
+    ensure!(time - WARMUP.min(time / 2) >= MIN_SAMPLE_TIME, "the measurement interval is too short");
     if ab.is_set() {
         bail!("{}", ab.reason().unwrap_or_else(|| "cancelled by the user".into()));
     }
@@ -123,7 +147,7 @@ pub fn run(cfg: &Config, host: &str, dir: Dir, streams: u8, time: Duration, ab: 
                 }
             })
             .expect("spawn bench thread");
-        let res = session(cfg, host, dir, streams, time, &sab);
+        let res = session(cfg, host, addr, dir, streams, time, &sab);
         sab.trigger("measurement finished");
         res
     })
@@ -132,6 +156,15 @@ pub fn run(cfg: &Config, host: &str, dir: Dir, streams: u8, time: Duration, ab: 
 /// Upload 1 stream, upload 4 streams, download 1 stream, download 4 streams (about 9 s).
 /// `progress` gets a step number 1..=4 before each run.
 pub fn network(cfg: &Config, host: &str, ab: &Abort, progress: impl Fn(u32)) -> Result<NetProfile> {
+    network_with_peer(cfg, host, ab, progress).map(|(profile, _)| profile)
+}
+
+/// Measure the four runs on the same permitted peer and return its authenticated address.
+pub fn network_with_peer(cfg: &Config, host: &str, ab: &Abort, progress: impl Fn(u32)) -> Result<(NetProfile, IpAddr)> {
+    if ab.is_set() {
+        return Err(ab.err());
+    }
+    let addr = client::peer_address(cfg, host)?;
     let mut p = NetProfile::default();
     let steps: [(Dir, u8, &mut RunResult); 4] = [
         (Dir::Upload, 1, &mut p.up.one),
@@ -141,7 +174,7 @@ pub fn network(cfg: &Config, host: &str, ab: &Abort, progress: impl Fn(u32)) -> 
     ];
     for (i, (dir, streams, out)) in steps.into_iter().enumerate() {
         progress(i as u32 + 1);
-        *out = run(cfg, host, dir, streams, RUN_TIME, ab)?;
+        *out = run_at(cfg, host, addr, dir, streams, RUN_TIME, ab)?;
     }
     log::info!(
         "measured {host}: up {:.1}/{:.1} MB/s, down {:.1}/{:.1} MB/s (1/4 streams), RTT {:.1} ms",
@@ -151,7 +184,7 @@ pub fn network(cfg: &Config, host: &str, ab: &Abort, progress: impl Fn(u32)) -> 
         p.down.four.bytes_per_sec / 1e6,
         p.up.one.rtt_ms,
     );
-    Ok(p)
+    Ok((p, addr.ip()))
 }
 
 /// The handshake's refusals, in words for a measurement.
@@ -167,7 +200,15 @@ fn explain(e: anyhow::Error) -> anyhow::Error {
     }
 }
 
-fn session(cfg: &Config, host: &str, dir: Dir, streams: u8, time: Duration, sab: &Abort) -> Result<RunResult> {
+fn session(
+    cfg: &Config,
+    host: &str,
+    addr: SocketAddr,
+    dir: Dir,
+    streams: u8,
+    time: Duration,
+    sab: &Abort,
+) -> Result<RunResult> {
     let hello = Hello {
         proto_ver: PROTO_VER,
         slab_size: 1 << 20,
@@ -178,7 +219,7 @@ fn session(cfg: &Config, host: &str, dir: Dir, streams: u8, time: Duration, sab:
         namespace: String::new(),
         path: dir.wire_name().into(),
     };
-    let o = client::open(cfg, host, hello, sab, None).map_err(explain)?;
+    let o = client::open(cfg, host, addr, hello, sab, None).map_err(explain)?;
     let res = measure(&o.ctrl, &o.dialer, o.ack.streams, dir, time, sab, host);
     if let Err(e) = &res {
         // Tell the server why, as a failed transfer does (`session::close`).
@@ -203,7 +244,19 @@ fn measure(
     sab: &Abort,
     host: &str,
 ) -> Result<(f64, Vec<Option<TcpInfo>>)> {
-    let socks: Vec<TcpStream> = (0..streams).map(|i| dialer.dial(i)).collect::<Result<_>>()?;
+    // Dial in parallel even when the peer predates starting its timer on the last bind.
+    let socks: Vec<TcpStream> = std::thread::scope(|sc| {
+        let workers = (0..streams)
+            .map(|idx| {
+                std::thread::Builder::new().name(format!("bench-dial-{idx}")).spawn_scoped(sc, move || {
+                    dialer.dial(idx).inspect_err(|e| sab.trigger(format!("data stream {idx}: {e:#}")))
+                })
+            })
+            .collect::<std::io::Result<Vec<_>>>()
+            .inspect_err(|e| sab.trigger(format!("could not start a data dial: {e}")))?;
+        let sockets = workers.into_iter().map(|w| w.join().expect("bench dial thread")).collect();
+        if sab.is_set() { Err(sab.err()) } else { sockets }
+    })?;
     let handles: Vec<TcpStream> = socks.iter().map(|s| s.try_clone()).collect::<std::io::Result<_>>()?;
     let received = AtomicU64::new(0);
     let mut payload = vec![0u8; BUF];
@@ -212,6 +265,7 @@ fn measure(
     // Set once the measurement is over: from then on a failing data stream is expected.
     let finishing = AtomicBool::new(false);
     std::thread::scope(|sc| {
+        let t0 = Instant::now();
         let mut workers = Vec::new();
         for (i, s) in socks.into_iter().enumerate() {
             let (received, payload, finishing) = (&received, &payload[..], &finishing);
@@ -229,11 +283,13 @@ fn measure(
                 Err(e) => sab.trigger(format!("data stream {i}: {e}")),
             }
         }
-        let t0 = Instant::now();
         let mut reports: Vec<(u32, u64)> = Vec::new();
         let mut at_warm: Option<(Instant, u64)> = None;
         let timed = (|| -> Result<(Instant, u64)> {
             loop {
+                if sab.is_set() {
+                    return Err(sab.err());
+                }
                 let now = Instant::now();
                 if at_warm.is_none() && now >= t0 + warm {
                     at_warm = Some((now, received.load(Ordering::SeqCst)));
@@ -270,13 +326,10 @@ fn measure(
         }
         let end = timed?;
         let rate = match dir {
-            Dir::Upload => upload_rate(&reports, warm.as_millis() as u32)
-                .ok_or_else(|| anyhow!("{host} sent too few progress reports to compute a rate"))?,
-            Dir::Download => {
-                let (t_w, b_w) = at_warm.expect("taken before the end");
-                (end.1 - b_w) as f64 / end.0.duration_since(t_w).as_secs_f64().max(1e-3)
-            }
-        };
+            Dir::Upload => upload_rate(&reports, warm.as_millis() as u32),
+            Dir::Download => at_warm.and_then(|start| download_rate(start, end)),
+        }
+        .ok_or_else(|| anyhow!("{host} did not provide a valid {} measurement interval", dir.wire_name()))?;
         Ok((rate, infos))
     })
 }
@@ -305,10 +358,11 @@ fn count_all(mut s: TcpStream, received: &AtomicU64) -> std::io::Result<()> {
 
 /// Bytes per second between `warm_ms` and the last report, from the server's
 /// `(elapsed_ms, bytes)` reports. The count at `warm_ms` is interpolated between the reports
-/// around it (the session start counts as `(0, 0)`). `None` without a report after `warm_ms`.
+/// around it (the session start counts as `(0, 0)`).
 fn upload_rate(reports: &[(u32, u64)], warm_ms: u32) -> Option<f64> {
     let &(end_ms, end_bytes) = reports.last()?;
-    if end_ms <= warm_ms {
+    let measured = Duration::from_millis(u64::from(end_ms.checked_sub(warm_ms)?));
+    if measured < MIN_SAMPLE_TIME || reports.windows(2).any(|w| w[0].0 > w[1].0 || w[0].1 > w[1].1) {
         return None;
     }
     let mut before = (0u32, 0u64);
@@ -324,7 +378,14 @@ fn upload_rate(reports: &[(u32, u64)], warm_ms: u32) -> Option<f64> {
     let span = f64::from(after.0 - before.0);
     let frac = if span > 0.0 { f64::from(warm_ms - before.0) / span } else { 0.0 };
     let at_warm = before.1 as f64 + after.1.saturating_sub(before.1) as f64 * frac;
-    Some((end_bytes as f64 - at_warm).max(0.0) / (f64::from(end_ms - warm_ms) / 1e3))
+    let bytes = end_bytes as f64 - at_warm;
+    (bytes > 0.0).then(|| bytes / measured.as_secs_f64())
+}
+
+fn download_rate(start: (Instant, u64), end: (Instant, u64)) -> Option<f64> {
+    let elapsed = end.0.checked_duration_since(start.0)?;
+    let bytes = end.1.checked_sub(start.1)?;
+    (elapsed >= MIN_SAMPLE_TIME && bytes > 0).then(|| bytes as f64 / elapsed.as_secs_f64())
 }
 
 /// The smallest RTT the OS reports for any data connection (its minimum when known), in µs.
@@ -360,6 +421,19 @@ mod tests {
         assert!((r - 4e6).abs() < 1.0, "{r}");
         assert_eq!(upload_rate(&[], 500), None);
         assert_eq!(upload_rate(&[(250, 10), (500, 20)], 500), None, "nothing after the warm-up");
+        assert_eq!(upload_rate(&[(500, 20), (501, 21)], 500), None);
+        assert_eq!(upload_rate(&[(500, 20), (1000, 20)], 500), None);
+        assert_eq!(upload_rate(&[(500, 20), (750, 10), (1000, 40)], 500), None);
+    }
+
+    #[test]
+    fn download_rate_requires_a_measured_interval_with_bytes() {
+        let start = Instant::now();
+        let end = start + Duration::from_millis(500);
+        assert_eq!(download_rate((start, 200), (end, 300)), Some(200.0));
+        assert_eq!(download_rate((end, 200), (end, 300)), None);
+        assert_eq!(download_rate((start, 200), (end, 200)), None);
+        assert_eq!(download_rate((start, 200), (end, 100)), None);
     }
 
     #[test]

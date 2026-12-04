@@ -3,6 +3,8 @@
 //! `op::BENCH` end to end: a real server on 127.0.0.1 (loopback allowed via
 //! `dev.allow_loopback`) and the real measuring client, in one process.
 
+use std::io::{ErrorKind, Read, Write};
+use std::net::TcpStream;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -44,6 +46,75 @@ fn bench_upload_and_download_measure_a_rate() {
             assert_eq!(r.retrans_pct, None, "retransmissions are only known when the client sends");
         }
     }
+}
+
+#[test]
+fn bench_waits_for_all_streams_and_resets_a_duplicate() {
+    use tailpipe::proto::{Hello, Msg, PROTO_VER, SessionTotals, encode_data_bind, op, read_msg, status, write_msg};
+
+    fn report(ctrl: &mut TcpStream) -> (u32, u64) {
+        loop {
+            match read_msg(ctrl).unwrap() {
+                Msg::BenchReport { elapsed_ms, bytes } => return (elapsed_ms, bytes),
+                Msg::Heartbeat(_) => {}
+                msg => panic!("unexpected {} during a measurement", msg.type_name()),
+            }
+        }
+    }
+
+    let dir = scratch("bench-bind");
+    let srv = TestServer::start(&dir.join("root"), |_| {});
+    let mut ctrl = TcpStream::connect(srv.addr).unwrap();
+    ctrl.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let hello = Hello {
+        proto_ver: PROTO_VER,
+        slab_size: MIB as u32,
+        streams: 2,
+        zstd_level: 1,
+        client_flags: 0,
+        op: op::BENCH,
+        namespace: String::new(),
+        path: "upload".into(),
+    };
+    write_msg(&mut ctrl, &Msg::Hello(hello)).unwrap();
+    let Msg::AuthChallenge(sn) = read_msg(&mut ctrl).unwrap() else { panic!("expected AUTH_CHALLENGE") };
+    let nonce = tailpipe::auth::random_bytes();
+    let psk = hex::decode(PSK).unwrap();
+    let mac = tailpipe::auth::respond(&psk, &sn, &nonce);
+    write_msg(&mut ctrl, &Msg::AuthResponse { nonce, mac }).unwrap();
+    let Msg::HelloAck(ack) = read_msg(&mut ctrl).unwrap() else { panic!("expected HELLO_ACK") };
+    assert_eq!(ack.status, status::OK);
+
+    let bind = |idx| {
+        let mut data = TcpStream::connect(srv.addr).unwrap();
+        data.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        data.write_all(&encode_data_bind(&ack.session_id, idx)).unwrap();
+        data
+    };
+    let mut first = bind(0);
+    first.write_all(&[7; 1024]).unwrap();
+    assert_eq!(report(&mut ctrl), (0, 0));
+    assert_eq!(report(&mut ctrl), (0, 0));
+    let mut second = bind(1);
+    second.write_all(&[8; 1024]).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let (elapsed_ms, bytes) = report(&mut ctrl);
+        if bytes == 2048 {
+            assert!(elapsed_ms > 0);
+            break;
+        }
+        assert!(Instant::now() < deadline, "both streams did not start");
+    }
+
+    let mut duplicate = bind(0);
+    assert_eq!(duplicate.read(&mut [0]).unwrap_err().kind(), ErrorKind::ConnectionReset);
+    first.write_all(&[9; 1024]).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while report(&mut ctrl).1 < 3072 {
+        assert!(Instant::now() < deadline, "the original stream stopped");
+    }
+    write_msg(&mut ctrl, &Msg::Finish(SessionTotals { files: 0, raw_bytes: 0, wire_bytes: 0 })).unwrap();
 }
 
 #[test]
@@ -192,7 +263,10 @@ fn network_runs_four_steps() {
     let srv = TestServer::start(&dir.join("root"), |c| c.server.max_sessions = 1);
     let steps = Mutex::new(Vec::new());
     let t = Instant::now();
-    let p = bench::network(&srv.client_cfg(), HOST, &Abort::new(), |s| steps.lock().unwrap().push(s)).unwrap();
+    let (p, ip) =
+        bench::network_with_peer(&srv.client_cfg(), "LOCALHOST", &Abort::new(), |s| steps.lock().unwrap().push(s))
+            .unwrap();
+    assert_eq!(ip, srv.addr.ip());
     assert_eq!(*steps.lock().unwrap(), [1, 2, 3, 4]);
     assert!(p.up.scaling() > 0.0 && p.down.scaling() > 0.0, "{p:?}");
     for r in [p.up.one, p.up.four, p.down.one, p.down.four] {

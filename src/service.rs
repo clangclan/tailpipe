@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use windows_service::service::{
     Service, ServiceAccess, ServiceAction, ServiceActionType, ServiceControl, ServiceControlAccept,
     ServiceErrorControl, ServiceExitCode, ServiceFailureActions, ServiceFailureResetPeriod, ServiceInfo,
-    ServiceStartType, ServiceState, ServiceStatus, ServiceType,
+    ServiceStartType, ServiceState, ServiceStatus, ServiceType, UserEventCode,
 };
 use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
@@ -33,6 +33,8 @@ const ERROR_SERVICE_NOT_ACTIVE: i32 = 1062;
 const ERROR_SERVICE_MARKED_FOR_DELETE: i32 = 1072;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const NEED_ADMIN: &str = "open the service manager (this needs administrator rights)";
+const STOP_IF_IDLE: u32 = 128;
+const ERROR_BUSY: u32 = 170;
 
 static CONFIG_PATH: OnceLock<PathBuf> = OnceLock::new();
 
@@ -83,23 +85,35 @@ fn run_service(cfg: Result<Config>) -> Result<()> {
     // The handle exists only after `register`, which takes the handler.
     let handle = std::sync::Arc::new(OnceLock::<service_control_handler::ServiceStatusHandle>::new());
     let in_handler = handle.clone();
-    let handler = move |ev| match ev {
-        ServiceControl::Stop | ServiceControl::Shutdown => {
-            // Tell Windows at once that the stop is under way; the server may need seconds to finish.
-            if let Some(h) = in_handler.get() {
-                let _ = h.set_service_status(status(ServiceState::StopPending, 0));
+    let gate = std::sync::Arc::new(crate::server::SessionGate::default());
+    let admissions = gate.clone();
+    let handler = move |ev| {
+        if let ServiceControl::UserEvent(code) = ev {
+            if code.to_raw() != STOP_IF_IDLE {
+                return ServiceControlHandlerResult::NotImplemented;
             }
-            let _ = stop_tx.try_send(());
-            ServiceControlHandlerResult::NoError
+            if !admissions.close_if_idle() {
+                return ServiceControlHandlerResult::Other(ERROR_BUSY);
+            }
         }
-        ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
-        _ => ServiceControlHandlerResult::NotImplemented,
+        match ev {
+            ServiceControl::Stop | ServiceControl::Shutdown | ServiceControl::UserEvent(_) => {
+                // Tell Windows at once that the stop is under way; the server may need seconds to finish.
+                if let Some(h) = in_handler.get() {
+                    let _ = h.set_service_status(status(ServiceState::StopPending, 0));
+                }
+                let _ = stop_tx.try_send(());
+                ServiceControlHandlerResult::NoError
+            }
+            ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
+            _ => ServiceControlHandlerResult::NotImplemented,
+        }
     };
     let h = service_control_handler::register(SERVICE_NAME, handler)?;
     let _ = handle.set(h);
     h.set_service_status(status(ServiceState::Running, 0))?;
     log::info!("tailpipe {} service started", env!("CARGO_PKG_VERSION"));
-    let res = cfg.and_then(|c| crate::server::serve(c, Ui::Log, stop_rx));
+    let res = cfg.and_then(|c| crate::server::serve_with_gate(c, Ui::Log, stop_rx, gate));
     if let Err(e) = &res {
         log::error!("{e:#}");
     }
@@ -220,6 +234,42 @@ pub fn stop_service(name: &str, wait: Duration) -> Result<()> {
     match open_existing(name, ServiceAccess::STOP | ServiceAccess::QUERY_STATUS)? {
         Some(svc) => stop_and_wait(&svc, wait),
         None => Ok(()),
+    }
+}
+
+/// The service itself closes admission only if there are no active PUSH, PULL or BENCH
+/// sessions. An ordinary STOP here would cancel transfers initiated on another PC.
+pub fn stop_for_update(name: &str, wait: Duration) -> Result<bool> {
+    let Some(svc) = open_existing(name, ServiceAccess::USER_DEFINED_CONTROL | ServiceAccess::QUERY_STATUS)? else {
+        return Ok(false);
+    };
+    let deadline = Instant::now() + wait;
+    let mut requested = false;
+    loop {
+        match svc.query_status()?.current_state {
+            ServiceState::Stopped => return Ok(requested),
+            ServiceState::Running if !requested => {
+                let code = UserEventCode::from_raw(STOP_IF_IDLE)?;
+                match svc.notify(code) {
+                    Ok(_) => requested = true,
+                    Err(e) if os_code(&e) == Some(ERROR_SERVICE_NOT_ACTIVE) => return Ok(false),
+                    Err(e) if os_code(&e) == Some(ERROR_BUSY as i32) => {
+                        bail!("다른 PC가 공유 서비스를 사용 중입니다. 전송이 끝난 뒤 업데이트를 다시 시도하세요.")
+                    }
+                    Err(e) => return Err(e).context("공유 서비스의 안전한 중지를 확인할 수 없습니다. 구버전 서비스라면 전송이 끝난 뒤 서비스를 중지하고 업데이트를 다시 시도하세요."),
+                }
+            }
+            ServiceState::Running if requested => {
+                bail!(
+                    "공유 서비스가 안전한 중지를 확인하지 않았습니다. 전송이 끝난 뒤 서비스를 중지하고 다시 시도하세요."
+                )
+            }
+            _ => {}
+        }
+        if Instant::now() >= deadline {
+            bail!("공유 서비스가 중지되지 않아 업데이트를 보류했습니다.");
+        }
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
 

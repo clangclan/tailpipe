@@ -347,12 +347,10 @@ fn run(cli: Cli) -> Result<ExitCode> {
 #[cfg(windows)]
 fn service_install(config_path: &std::path::Path) -> Result<()> {
     use tailpipe::service::{self as svc, FIREWALL_RULE, SERVICE_NAME};
-    let cfg = config::Config::load(config_path)?;
-    if cfg.server.root.trim().is_empty() {
-        bail!("set server.root in {} before installing the service", config_path.display());
+    let (exe, abs, cfg, notes) = tailpipe::install::prepare_cli_service(config_path)?;
+    for note in notes {
+        eprintln!("{note}");
     }
-    let abs = std::path::absolute(config_path)?;
-    let exe = std::env::current_exe()?;
     let args = vec!["--config".into(), abs.clone().into_os_string(), "service".into(), "run".into()];
     svc::install_service(&exe, args)?;
     println!("service `{SERVICE_NAME}` installed (config: {})", abs.display());
@@ -373,7 +371,7 @@ fn bench(cfg: &Config, host: &str) -> Result<()> {
     let cpu = tune::cpu_bench();
     let steps = ["upload, 1 stream", "upload, 4 streams", "download, 1 stream", "download, 4 streams"];
     println!("measuring the network to {host} (about 10 s)...");
-    let net = b::network(cfg, host, &tailpipe::abort::Abort::new(), |step| {
+    let (net, ip) = b::network_with_peer(cfg, host, &tailpipe::abort::Abort::new(), |step| {
         let what = steps.get(step as usize - 1).copied().unwrap_or("");
         println!("  step {step}/4: {what}");
     })?;
@@ -383,7 +381,7 @@ fn bench(cfg: &Config, host: &str) -> Result<()> {
         .unwrap_or_default();
     let profile = Profile { measured_at, version: env!("CARGO_PKG_VERSION").into(), net, cpu };
     let store = Store::open(&Store::default_path());
-    store.put(host, &profile)?;
+    store.put_for_peer(host, ip, &profile)?;
 
     let mbps = |bps: f64| format!("{:.1} MB/s", bps / 1e6);
     let line = |name: &str, d: &DirResult| {

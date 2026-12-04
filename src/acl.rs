@@ -27,9 +27,9 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
-    FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle, READ_CONTROL, WRITE_DAC,
-    WRITE_OWNER,
+    FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_EXECUTE, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
+    GetFileInformationByHandle, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -144,6 +144,13 @@ fn open_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
 /// Hold a real directory in place while its direct entries are accessed.
 pub(crate) fn hold_plain_dir(path: &Path) -> std::io::Result<Option<std::fs::File>> {
     let f = open_no_follow(path)?;
+    Ok(look(&f)?.real_dir().then_some(f))
+}
+
+/// Pin an untrusted input directory while the elevated updater reads its descendants.
+pub(crate) fn hold_update_source_dir(path: &Path) -> std::io::Result<Option<std::fs::File>> {
+    // Attribute-only handles do not participate in Windows' share-mode enforcement.
+    let f = open_secured(path, FILE_TRAVERSE, FILE_SHARE_READ)?;
     Ok(look(&f)?.real_dir().then_some(f))
 }
 
@@ -460,6 +467,86 @@ fn create(dir: &Path, sddl: &str) -> Result<()> {
     Ok(())
 }
 
+/// Create the elevated installer's private scratch directory atomically.
+pub(crate) fn create_update_dir(dir: &Path) -> Result<()> {
+    create(dir, "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")
+}
+
+/// Pin an installed program or program directory with a trusted owner and no user write access.
+pub(crate) fn hold_program_path(path: &Path, directory: bool) -> Result<std::fs::File> {
+    use windows_sys::Win32::Foundation::{GENERIC_EXECUTE, GENERIC_READ};
+    use windows_sys::Win32::Security::{
+        ACCESS_ALLOWED_ACE, ACE_HEADER, GetAce, GetSecurityDescriptorDacl, INHERIT_ONLY_ACE,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_EXECUTE, FILE_GENERIC_READ};
+
+    let access = if directory { FILE_TRAVERSE } else { FILE_EXECUTE };
+    let f = open_secured(path, access, FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .with_context(|| format!("open {}", path.display()))?;
+    let seen = look(&f)?;
+    anyhow::ensure!(
+        (if directory { seen.real_dir() } else { seen.single_file() })
+            && seen.owner.as_deref().is_some_and(|owner| SYSTEM_OWNERS.contains(&owner)),
+        "unsafe program path {}",
+        path.display()
+    );
+    let mut sd = std::ptr::null_mut();
+    // SAFETY: `f` is an open READ_CONTROL handle. The returned descriptor owns its DACL and SIDs.
+    unsafe {
+        let null = std::ptr::null_mut();
+        let err = GetSecurityInfo(
+            f.as_raw_handle() as _,
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            null,
+            null,
+            null as _,
+            null as _,
+            &mut sd,
+        );
+        if err != 0 || sd.is_null() {
+            bail!("read permissions of {}: {}", path.display(), std::io::Error::from_raw_os_error(err as i32));
+        }
+        let sd = Descriptor(sd);
+        let (mut present, mut dacl, mut defaulted) = (0, std::ptr::null_mut(), 0);
+        anyhow::ensure!(
+            GetSecurityDescriptorDacl(sd.0, &mut present, &mut dacl, &mut defaulted) != 0
+                && present != 0
+                && !dacl.is_null(),
+            "missing permissions on {}",
+            path.display()
+        );
+        let read_execute = GENERIC_READ | GENERIC_EXECUTE | FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
+        for index in 0..u32::from((*dacl).AceCount) {
+            let mut entry = std::ptr::null_mut();
+            anyhow::ensure!(
+                GetAce(dacl, index, &mut entry) != 0 && !entry.is_null(),
+                "invalid permissions on {}",
+                path.display()
+            );
+            let header = &*entry.cast::<ACE_HEADER>();
+            match header.AceType {
+                // ACCESS_ALLOWED_ACE_TYPE: extra rights require a trusted trustee.
+                0 => {
+                    let ace = &*entry.cast::<ACCESS_ALLOWED_ACE>();
+                    if ace.Mask & !read_execute != 0 {
+                        let owner = sid_string(std::ptr::addr_of!(ace.SidStart).cast_mut().cast())?;
+                        let creator = owner == "S-1-3-0" && u32::from(header.AceFlags) & INHERIT_ONLY_ACE != 0;
+                        anyhow::ensure!(
+                            creator || SYSTEM_OWNERS.contains(&owner.as_str()),
+                            "non-admin write permissions on {}",
+                            path.display()
+                        );
+                    }
+                }
+                1 => {} // ACCESS_DENIED_ACE_TYPE only removes access.
+                _ => bail!("unsupported permissions on {}", path.display()),
+            }
+        }
+    }
+    Ok(f)
+}
+
 /// The first free `<dir>.old-<n>`.
 fn aside_name(dir: &Path) -> Result<PathBuf> {
     for n in 1..10_000 {
@@ -628,7 +715,8 @@ mod tests {
     fn root(name: &str) -> PathBuf {
         let r = std::env::temp_dir().join(format!("tailpipe-acl-{name}-{}", std::process::id()));
         cleanup(&r);
-        std::fs::create_dir_all(&r).unwrap();
+        let sid = my_sid();
+        create(&r, &format!("O:{sid}D:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)")).unwrap();
         r
     }
 

@@ -92,6 +92,10 @@ impl History {
         self.at.is_none_or(|at| now.saturating_duration_since(at) >= STEP)
     }
 
+    pub(super) fn start_clock(&mut self, now: Instant) {
+        self.at.get_or_insert(now);
+    }
+
     /// Take a sample if a second has passed since the last one. `live` is every job that is
     /// connecting or running: `(id, this side sends, its counters)`. A job seen for the first
     /// time counts from zero; a job no longer listed is dropped.

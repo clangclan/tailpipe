@@ -329,6 +329,7 @@ fn resumes_an_interrupted_pull() {
     assert_eq!(sum.data_bytes, size as u64 - hwm);
     assert_same_tree(&root, &back);
     assert!(!has_partial_files(&back));
+    assert_eq!(std::fs::read_dir(&back).unwrap().count(), 1, "resume should also clean up the destination lock");
     drop(srv);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -733,7 +734,8 @@ fn auto_push_uses_the_stored_measurement() {
     let srv = TestServer::start(&root, |_| {});
     let stats = Arc::new(Stats::default());
     let opts = Options { stats: Some(stats.clone()), tuning_store: Some(store.clone()), ..quiet() };
-    let s = push(&srv, &slash(&src), "", &opts).expect("auto push");
+    let s =
+        client::push(&srv.client_cfg(), &slash(&src), "localhost", "", &opts).expect("auto push through a host name");
     assert!(s.ok(), "{:?}", s.failures);
     assert_same_tree(&src, &root);
     let snap = stats.snapshot();
@@ -770,6 +772,25 @@ fn manual_mode_keeps_config_values() {
     assert_same_tree(&src, &root);
     let snap = stats.snapshot();
     assert_eq!((snap.streams, snap.slab, snap.zstd_level), (3, 2 << 20, 4));
+}
+
+#[test]
+fn server_negotiates_a_slab_that_keeps_its_pool_within_budget() {
+    let dir = scratch("auto-slab-budget");
+    let (src, root) = (dir.join("src"), dir.join("root"));
+    write_big(&src.join("data.bin"), 16, 15 * MIB);
+    let srv = TestServer::start(&root, |c| c.transfer.memory_budget_mib = 64);
+    let stats = Arc::new(Stats::default());
+    let opts = Options {
+        slab_mib: Some(16),
+        stats: Some(stats.clone()),
+        tuning_store: Some(dir.join("tuning.json")),
+        ..quiet()
+    };
+    let s = push(&srv, &slash(&src), "", &opts).expect("push with a negotiated slab");
+    assert!(s.ok(), "{:?}", s.failures);
+    assert_eq!(stats.snapshot().slab, 7 << 20);
+    assert_same_tree(&src, &root);
 }
 
 /// A TCP proxy in front of `upstream`: bytes towards the server are paced to `rate` bytes per

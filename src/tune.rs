@@ -1,13 +1,16 @@
 //! Automatic transfer parameters (design: auto-tune §3-§5): the CPU benchmark, the per-host
 //! measurement store and the rules that turn measurements into session parameters.
 
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions};
+use std::io::ErrorKind;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 use crate::bench::NetProfile;
-use crate::config::TransferConfig;
+use crate::config::{MIN_POOL_SLABS, TransferConfig};
 
 /// zstd levels the CPU benchmark measures and the adaptive controller steps through.
 pub const LEVELS: [u8; 4] = [1, 3, 6, 9];
@@ -108,7 +111,16 @@ pub struct Profile {
     pub cpu: CpuProfile,
 }
 
-/// `tuning.json`: `{"hosts": {"<host>": Profile}}`, keyed by the job's host string.
+/// The key shared by stored profiles and the hosts that use them.
+pub(crate) fn host_key(host: &str) -> String {
+    let host = host.trim().trim_end_matches('.');
+    match host.parse::<IpAddr>() {
+        Ok(ip) => crate::net::canonical_ip(ip).to_string(),
+        Err(_) => host.to_ascii_lowercase(),
+    }
+}
+
+/// `tuning.json`: `{"hosts": {"<host>": Profile}}`, keyed by normalized host.
 pub struct Store {
     path: PathBuf,
 }
@@ -131,29 +143,118 @@ impl Store {
     }
     /// Every stored host (an unreadable or missing file is empty).
     pub fn all(&self) -> BTreeMap<String, Profile> {
-        std::fs::read(&self.path)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<StoreFile>(&b).ok())
-            .map(|f| f.hosts)
-            .unwrap_or_default()
+        self.snapshot().hosts
+    }
+
+    pub(crate) fn snapshot(&self) -> StoreFile {
+        self.read().unwrap_or_default()
     }
     pub fn get(&self, host: &str) -> Option<Profile> {
-        self.all().remove(host)
+        self.all().remove(&host_key(host))
     }
-    /// Replace `host`'s entry, written atomically.
+    /// A named profile from a different address must not override the current peer.
+    pub(crate) fn get_for_peer(&self, host: &str, ip: IpAddr) -> Option<Profile> {
+        self.read().ok()?.for_peer(host, ip).cloned()
+    }
+    /// Replace `host`'s entry, serializing the read and atomic write across processes.
     pub fn put(&self, host: &str, p: &Profile) -> Result<()> {
-        let mut hosts = self.all();
-        hosts.insert(host.to_string(), p.clone());
-        let mut text = serde_json::to_vec_pretty(&StoreFile { hosts })?;
+        self.put_inner(host, None, p)
+    }
+
+    /// Save a measurement for the host and the authenticated peer address.
+    pub fn put_for_peer(&self, host: &str, ip: IpAddr, p: &Profile) -> Result<()> {
+        self.put_inner(host, Some(crate::net::canonical_ip(ip)), p)
+    }
+
+    fn put_inner(&self, host: &str, ip: Option<IpAddr>, p: &Profile) -> Result<()> {
+        let mut name = self.path.file_name().context("missing tuning store filename")?.to_os_string();
+        name.push(".lock");
+        let lock_path = self.path.with_file_name(name);
+        if let Some(dir) = lock_path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+        }
+        // Atomic publication replaces the store's filesystem identity. The lock lives on a
+        // stable sibling shared by the GUI and CLI and is released when its handle closes.
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .with_context(|| format!("open {}", lock_path.display()))?;
+        lock.lock().with_context(|| format!("lock {}", lock_path.display()))?;
+        let mut file = self.read()?;
+        let host = host_key(host);
+        if let Some(ip) = ip {
+            let address = ip.to_string();
+            if host != address {
+                file.addresses.insert(host.clone(), ip);
+                file.hosts.insert(address, p.clone());
+            }
+        } else {
+            file.addresses.remove(&host);
+        }
+        file.hosts.insert(host, p.clone());
+        let mut text = serde_json::to_vec_pretty(&file)?;
         text.push(b'\n');
         crate::config::write_atomic(&self.path, &text)
+    }
+
+    fn read(&self) -> Result<StoreFile> {
+        let bytes = match fs::read(&self.path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(StoreFile::default()),
+            Err(e) => return Err(e).with_context(|| format!("read {}", self.path.display())),
+        };
+        let file: StoreFile =
+            serde_json::from_slice(&bytes).with_context(|| format!("read {}", self.path.display()))?;
+        let mut normalized = StoreFile::default();
+        for (host, profile) in file.hosts {
+            let key = host_key(&host);
+            if normalized.hosts.get(&key).is_none_or(|previous| previous.measured_at <= profile.measured_at) {
+                if let Some(&ip) = file.addresses.get(&host) {
+                    normalized.addresses.insert(key.clone(), crate::net::canonical_ip(ip));
+                } else {
+                    normalized.addresses.remove(&key);
+                }
+                normalized.hosts.insert(key, profile);
+            }
+        }
+        Ok(normalized)
     }
 }
 
 #[derive(Serialize, Deserialize, Default)]
-struct StoreFile {
+pub(crate) struct StoreFile {
     #[serde(default)]
     hosts: BTreeMap<String, Profile>,
+    /// A DNS name's address at measurement time (older profiles may lack a binding).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    addresses: BTreeMap<String, IpAddr>,
+}
+
+impl StoreFile {
+    fn for_peer(&self, host: &str, ip: IpAddr) -> Option<&Profile> {
+        let host = host_key(host);
+        let ip = crate::net::canonical_ip(ip);
+        let by_address = self.hosts.get(&ip.to_string());
+        match self.addresses.get(&host) {
+            Some(&old) if old == ip => {
+                self.hosts.get(&host).into_iter().chain(by_address).max_by_key(|p| p.measured_at)
+            }
+            Some(_) => by_address,
+            None => by_address.or_else(|| self.hosts.get(&host)),
+        }
+    }
+
+    /// The last profile the settings table can associate without resolving DNS on the UI thread.
+    pub(crate) fn for_display(&self, host: &str, known_ip: Option<IpAddr>) -> Option<&Profile> {
+        let host = host_key(host);
+        match known_ip.or_else(|| self.addresses.get(&host).copied()) {
+            Some(ip) => self.for_peer(&host, ip),
+            None => self.hosts.get(&host),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -179,7 +280,81 @@ mod store_tests {
         assert_eq!(p.cpu.speed(0), None);
         std::fs::write(st.path(), b"{not json").unwrap();
         assert!(st.all().is_empty());
+        assert!(st.put("home-nas", &p).is_err());
+        assert_eq!(fs::read(st.path()).unwrap(), b"{not json");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn legacy_spellings_resolve_to_the_latest_profile() {
+        let dir = std::env::temp_dir().join(format!("tailpipe-tune-{}", hex::encode(crate::auth::random_bytes::<8>())));
+        let st = Store::open(&dir.join("tuning.json"));
+        let mut newer =
+            Profile { measured_at: 2, version: "0.4.0".into(), net: Default::default(), cpu: Default::default() };
+        let older = Profile { measured_at: 1, ..newer.clone() };
+        let hosts = BTreeMap::from([
+            ("HOME-NAS.tailnet.ts.net.".into(), newer.clone()),
+            ("home-nas.tailnet.ts.net".into(), older),
+            ("FD7A:115C:A1E0:0:0:0:0:1".into(), newer.clone()),
+        ]);
+        let file = StoreFile { hosts, ..Default::default() };
+        crate::config::write_atomic(st.path(), &serde_json::to_vec(&file).unwrap()).unwrap();
+        assert_eq!(st.get("Home-NAS.Tailnet.TS.NET"), Some(newer.clone()));
+        assert_eq!(st.get("fd7a:115c:a1e0::1"), Some(newer.clone()));
+        newer.measured_at = 3;
+        st.put("HOME-NAS.tailnet.ts.net.", &newer).unwrap();
+        assert_eq!(st.get("home-nas.tailnet.ts.net"), Some(newer));
+        assert_eq!(st.all().len(), 2);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_name_uses_the_profile_of_its_current_address() {
+        let dir = std::env::temp_dir().join(format!("tailpipe-tune-{}", hex::encode(crate::auth::random_bytes::<8>())));
+        let st = Store::open(&dir.join("tuning.json"));
+        let mut p =
+            Profile { measured_at: 10, version: "0.4.1".into(), net: Default::default(), cpu: Default::default() };
+        let a = "100.64.0.1".parse().unwrap();
+        let b = "100.64.0.2".parse().unwrap();
+        st.put_for_peer("NAS.tailnet.ts.net", a, &p).unwrap();
+        assert_eq!(st.get_for_peer("100.64.0.1", a), Some(p.clone()));
+        assert_eq!(st.get_for_peer("nas.tailnet.ts.net", b), None);
+        p.measured_at = 5;
+        st.put_for_peer("100.64.0.2", b, &p).unwrap();
+        assert_eq!(st.get_for_peer("nas.tailnet.ts.net", b), Some(p.clone()));
+        p.measured_at = 15;
+        st.put_for_peer("100.64.0.1", a, &p).unwrap();
+        assert_eq!(st.get_for_peer("nas.tailnet.ts.net", a), Some(p));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn concurrent_writes_keep_every_hosts_profile() {
+        let dir = std::env::temp_dir().join(format!("tailpipe-tune-{}", hex::encode(crate::auth::random_bytes::<8>())));
+        let path = dir.join("tuning.json");
+        let writers = 12;
+        let ready = std::sync::Barrier::new(writers);
+        std::thread::scope(|scope| {
+            for i in 0..writers {
+                let (path, ready) = (&path, &ready);
+                scope.spawn(move || {
+                    let profile = Profile {
+                        measured_at: i as i64,
+                        version: "0.4.0".into(),
+                        net: Default::default(),
+                        cpu: Default::default(),
+                    };
+                    ready.wait();
+                    Store::open(path).put(&format!("peer-{i}"), &profile).unwrap();
+                });
+            }
+        });
+        let hosts = Store::open(&path).all();
+        assert_eq!(hosts.len(), writers);
+        for i in 0..writers {
+            assert_eq!(hosts[&format!("peer-{i}")].measured_at, i as i64);
+        }
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
 
@@ -200,22 +375,27 @@ pub struct Params {
 }
 
 /// Parameters for sending (`push = true`, uses `net.up`) or receiving (`net.down`).
-/// Without a profile: the 0.3.0 defaults from `t` with `adaptive = true`.
+/// Without a profile: configured defaults within the slab pool budget, with `adaptive = true`.
 /// `t.auto == false` is the caller's business (it does not call this).
 pub fn choose(profile: Option<&Profile>, push: bool, t: &TransferConfig) -> Params {
-    let Some(pr) = profile else {
+    let budget = t.memory_budget_mib;
+    let Some((pr, d)) = profile
+        .map(|pr| (pr, if push { &pr.net.up } else { &pr.net.down }))
+        .filter(|(_, d)| d.one.valid_rate() && d.four.valid_rate())
+    else {
+        let slab_mib = t.slab_size_mib.min(max_pool_slab_mib(budget));
+        let cap = pool_capacity(slab_mib as usize * MIB_BYTES, budget);
         return Params {
-            slab_mib: t.slab_size_mib,
+            slab_mib,
             streams: t.data_streams,
             socket_buf: t.socket_buf(),
-            pool_tx: t.max_pool_slabs_tx,
-            pool_rx: t.max_pool_slabs_rx,
+            pool_tx: t.max_pool_slabs_tx.min(cap),
+            pool_rx: t.max_pool_slabs_rx.min(cap),
             zstd_level: t.zstd_level,
             zstd_workers: t.zstd_workers,
             adaptive: true,
         };
     };
-    let d = if push { &pr.net.up } else { &pr.net.down };
     let scaling = d.scaling();
     let streams: u8 = if scaling >= 3.5 {
         8
@@ -227,25 +407,24 @@ pub fn choose(profile: Option<&Profile>, push: bool, t: &TransferConfig) -> Para
         2
     };
     let run = if streams == 2 { &d.one } else { &d.four };
-    // A failed or empty measurement: treat it as a very slow link rather than divide by zero.
-    let r = if run.bytes_per_sec.is_finite() && run.bytes_per_sec > 0.0 { run.bytes_per_sec } else { 1.0 };
+    let r = run.bytes_per_sec;
     let rtt = if run.rtt_ms.is_finite() && run.rtt_ms > 0.0 { run.rtt_ms / 1000.0 } else { 0.0 };
     let n = streams as f64;
 
     let per_stream = r / n;
     let mut slab_mib = 1u32;
-    while slab_mib < 16 && ((slab_mib as f64) * MIB) < per_stream {
+    let slab_limit = max_pool_slab_mib(budget);
+    while slab_mib * 2 <= slab_limit && f64::from(slab_mib) * MIB < per_stream {
         slab_mib *= 2;
     }
     let slab = slab_mib as f64 * MIB;
 
     let socket_buf = (4.0 * r * rtt / n).ceil().clamp(512.0 * 1024.0, 16.0 * MIB) as usize;
 
-    // `validate` demands at least 8 slabs; that floor wins over a very small budget.
-    let cap = ((t.memory_budget_mib as usize) / slab_mib as usize).max(8);
+    let cap = pool_capacity(slab_mib as usize * MIB_BYTES, budget);
     // `as usize` saturates (an absurd stored rate gives usize::MAX), so add without overflow.
     let in_flight = (r * (4.0 * rtt).max(2.0) / slab).ceil() as usize;
-    let pool_tx = in_flight.saturating_add(2 * streams as usize + 8).clamp(8, cap);
+    let pool_tx = in_flight.saturating_add(2 * streams as usize + MIN_POOL_SLABS).min(cap);
     let pool_rx = ((pool_tx as f64 * 1.5).ceil() as usize).min(cap);
 
     let w = (pr.cpu.cores as usize / 2).clamp(2, 8);
@@ -268,7 +447,18 @@ pub fn choose(profile: Option<&Profile>, push: bool, t: &TransferConfig) -> Para
     Params { slab_mib, streams, socket_buf, pool_tx, pool_rx, zstd_level, zstd_workers, adaptive: true }
 }
 
-const MIB: f64 = 1048576.0;
+const MIB_BYTES: usize = 1 << 20;
+const MIB: f64 = MIB_BYTES as f64;
+
+/// The pool allocates a compression bound for each slab, including uncompressed blocks.
+pub(crate) fn pool_capacity(slab_bytes: usize, budget_mib: u32) -> usize {
+    let budget_bytes = u64::from(budget_mib) * MIB_BYTES as u64;
+    (budget_bytes / crate::pool::buf_len_for(slab_bytes) as u64) as usize
+}
+
+pub(crate) fn max_pool_slab_mib(budget_mib: u32) -> u32 {
+    (1..=16).rev().find(|&slab| pool_capacity(slab as usize * MIB_BYTES, budget_mib) >= MIN_POOL_SLABS).unwrap_or(1)
+}
 
 /// The highest level automatic mode starts at or adapts to when this side sends (a server's
 /// pull is capped by its own `server.max_zstd_level` instead).
@@ -286,15 +476,23 @@ pub fn apply(t: &mut TransferConfig, p: &Params) {
     t.zstd_workers = p.zstd_workers;
 }
 
-/// A per-run slab override on top of chosen parameters: keep the pools' memory (count x
-/// slab), within `budget_mib / slab` and at least 8 slabs, as [`choose`] does.
-pub fn refit_pools(p: &mut Params, slab_mib: u32, budget_mib: u32) {
-    let (old, new) = (p.slab_mib.max(1) as usize, slab_mib.max(1) as usize);
-    let cap = (budget_mib as usize / new).max(8);
-    let refit = |count: usize| count.saturating_mul(old).div_ceil(new).clamp(8, cap);
+/// An explicit slab size keeps the pools' approximate memory within the budget.
+pub fn refit_pools(p: &mut Params, slab_mib: u32, budget_mib: u32) -> Result<()> {
+    ensure!((1..=16).contains(&slab_mib), "transfer.slab_size_mib must be 1..=16");
+    let (old, new) = (p.slab_mib as usize * MIB_BYTES, slab_mib as usize * MIB_BYTES);
+    let cap = pool_capacity(new, budget_mib);
+    ensure!(
+        cap >= MIN_POOL_SLABS,
+        "{slab_mib} MiB slabs require more than transfer.memory_budget_mib = {budget_mib} for {MIN_POOL_SLABS} buffers"
+    );
+    let refit = |count: usize| {
+        let bytes = (count as u64).saturating_mul(crate::pool::buf_len_for(old) as u64);
+        (bytes.div_ceil(crate::pool::buf_len_for(new) as u64) as usize).clamp(MIN_POOL_SLABS, cap)
+    };
     p.pool_tx = refit(p.pool_tx);
     p.pool_rx = refit(p.pool_rx);
     p.slab_mib = slab_mib;
+    Ok(())
 }
 
 impl std::fmt::Display for Params {
@@ -348,15 +546,17 @@ mod tests {
     }
 
     #[test]
-    fn no_profile_is_the_0_3_0_defaults() {
+    fn no_profile_keeps_defaults_within_budget() {
         let t = TransferConfig::default();
         let p = choose(None, true, &t);
-        assert_eq!(p, params(4, 4, 8 << 20, 64, 96, 1, 4));
+        assert_eq!(p, params(4, 4, 8 << 20, 63, 63, 1, 4));
         assert_eq!(choose(None, false, &t), p);
-        // Applying the defaults changes nothing.
-        let mut t2 = t.clone();
-        apply(&mut t2, &p);
-        assert_eq!(format!("{t2:?}"), format!("{t:?}"));
+        let t = TransferConfig { memory_budget_mib: 64, ..t };
+        assert_eq!(choose(None, false, &t), params(4, 4, 8 << 20, 15, 15, 1, 4));
+        let t = TransferConfig { slab_size_mib: 16, ..t };
+        assert_eq!(choose(None, true, &t), params(7, 4, 8 << 20, 9, 9, 1, 4));
+        let failed = profile(dir(10e6, 0.0, 30.0), DirResult::default());
+        assert_eq!(choose(Some(&failed), true, &t), choose(None, true, &t));
     }
 
     #[test]
@@ -370,7 +570,7 @@ mod tests {
     fn fast_lan() {
         let pr = profile(dir(110e6, 280e6, 0.5), DirResult::default());
         let p = choose(Some(&pr), true, &TransferConfig::default());
-        assert_eq!(p, params(16, 6, 524_288, 16, 16, 6, 7));
+        assert_eq!(p, params(16, 6, 524_288, 15, 15, 6, 7));
     }
 
     #[test]
@@ -418,8 +618,9 @@ mod tests {
                 let mut t2 = t.clone();
                 apply(&mut t2, &p);
                 t2.validate().unwrap_or_else(|e| panic!("{bps} {rtt} {push}: {p}: {e:#}"));
-                assert!((8..=t.memory_budget_mib as usize).contains(&p.pool_tx), "{p}");
-                assert!((8..=t.memory_budget_mib as usize).contains(&p.pool_rx), "{p}");
+                let cap = pool_capacity(p.slab_mib as usize * MIB_BYTES, t.memory_budget_mib);
+                assert!((8..=cap).contains(&p.pool_tx), "{p}");
+                assert!((8..=cap).contains(&p.pool_rx), "{p}");
             }
         }
     }
@@ -427,20 +628,21 @@ mod tests {
     #[test]
     fn refit_pools_keeps_the_memory_for_another_slab() {
         let budget = TransferConfig::default().memory_budget_mib;
-        // 16 x 16 MiB chosen, then a 1 MiB slab: the same bytes, within budget / slab.
-        let mut p = params(16, 6, 524_288, 16, 16, 6, 7);
-        refit_pools(&mut p, 1, budget);
-        assert_eq!((p.slab_mib, p.pool_tx, p.pool_rx), (1, 256, 256));
+        // 15 x 16 MiB chosen, then a 1 MiB slab, keeping about the same memory.
+        let mut p = params(16, 6, 524_288, 15, 15, 6, 7);
+        refit_pools(&mut p, 1, budget).unwrap();
+        assert_eq!((p.slab_mib, p.pool_tx, p.pool_rx), (1, 240, 240));
         // 4 MiB x 21/32 -> 16 MiB: never below 8 slabs.
         let mut p = params(4, 4, 524_288, 21, 32, 9, 2);
-        refit_pools(&mut p, 16, budget);
+        refit_pools(&mut p, 16, budget).unwrap();
         assert_eq!((p.slab_mib, p.pool_tx, p.pool_rx), (16, 8, 8));
+        assert!(refit_pools(&mut p, 16, 64).is_err());
         // Never above budget / slab.
         let mut p = params(4, 4, 524_288, 64, 96, 1, 4);
-        refit_pools(&mut p, 8, budget);
-        assert_eq!((p.slab_mib, p.pool_tx, p.pool_rx), (8, 32, 32));
+        refit_pools(&mut p, 8, budget).unwrap();
+        assert_eq!((p.slab_mib, p.pool_tx, p.pool_rx), (8, 31, 31));
         let mut p = params(4, 4, 524_288, 21, 32, 9, 2);
-        refit_pools(&mut p, 2, budget);
+        refit_pools(&mut p, 2, budget).unwrap();
         assert_eq!((p.slab_mib, p.pool_tx, p.pool_rx), (2, 42, 64));
     }
 
@@ -452,9 +654,8 @@ mod tests {
         assert_eq!(p.streams, 6);
         assert_eq!(p.slab_mib, 8);
         assert_eq!(p.socket_buf, (4.0 * 50e6 * 0.2 / 6.0f64).ceil() as usize);
-        // ceil(50e6*2 / 8 MiB) = 12, + 12 + 8 = 32 = budget / slab.
-        assert_eq!(p.pool_tx, 32);
-        assert_eq!(p.pool_rx, 32);
+        assert_eq!(p.pool_tx, 31);
+        assert_eq!(p.pool_rx, 31);
     }
 
     #[test]
@@ -462,13 +663,13 @@ mod tests {
         let pr = profile(dir(6.0e6, 9.8e6, 31.0), DirResult::default());
         let t = TransferConfig { memory_budget_mib: 64, ..TransferConfig::default() };
         let p = choose(Some(&pr), true, &t);
-        // 64 MiB / 4 MiB slabs = 16 slabs at most.
-        assert_eq!((p.pool_tx, p.pool_rx), (16, 16));
-        // Never below the 8 slabs `validate` demands, even when the budget is smaller.
+        // A 64 MiB budget fits fifteen 4 MiB slabs including compression headroom.
+        assert_eq!((p.pool_tx, p.pool_rx), (15, 15));
+        // A faster link cannot choose a slab that would fit fewer than eight buffers.
         let pr = profile(dir(110e6, 280e6, 0.5), DirResult::default());
         let p = choose(Some(&pr), true, &t);
-        assert_eq!(p.slab_mib, 16);
-        assert_eq!((p.pool_tx, p.pool_rx), (8, 8));
+        assert_eq!(p.slab_mib, 4);
+        assert_eq!((p.pool_tx, p.pool_rx), (15, 15));
     }
 
     #[test]

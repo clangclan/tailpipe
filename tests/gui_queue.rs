@@ -45,19 +45,30 @@ fn wait_until(q: &Queue, id: u64, secs: u64, done: impl Fn(&JobView) -> bool) ->
 fn queue_runs_a_push_and_reports_done() {
     let dir = scratch("q-push");
     let root = dir.join("root");
-    write(&dir.join("src").join("보고서 최종.txt"), b"hello tailpipe");
+    let contents = vec![b'x'; 1 << 20];
+    write(&dir.join("src").join("보고서 최종.txt"), &contents);
     let srv = TestServer::start(&root, |_| {});
     let q = queue(&srv);
+    let mut history = tailpipe::gui::history::History::new();
+    let start = Instant::now();
+    q.sample_history(&mut history, start);
     let id = q.add(push_spec(&dir.join("src").join("보고서 최종.txt"), ""));
     let j = wait_until(&q, id, 15, |j| j.state.is_finished());
     assert_eq!(j.state, JobState::Done);
     assert_eq!(j.fraction(), 1.0);
-    assert_eq!(std::fs::read(root.join("보고서 최종.txt")).unwrap(), b"hello tailpipe");
+    assert_eq!(std::fs::read(root.join("보고서 최종.txt")).unwrap(), contents);
     let fin = q.finished_since(0);
     assert!(fin.iter().any(|f| f.id == id && f.seq >= 1), "{fin:?}");
     assert!(q.finished_since(fin.last().unwrap().seq).is_empty());
     q.clear_finished();
     assert!(q.jobs().is_empty());
+    let step = Duration::from_secs(1);
+    assert!(q.sample_history(&mut history, start + step).is_empty());
+    let last = history.samples().back().unwrap();
+    assert_eq!(last.data_bps, contents.len() as f64);
+    assert!(last.net_bps > 0.0);
+    q.sample_history(&mut history, start + step * 2);
+    assert_eq!(history.samples().back().unwrap().data_bps, 0.0);
 }
 
 /// Automatic mode in the queue reads the store it is given, and none without one (never the

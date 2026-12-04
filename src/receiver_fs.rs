@@ -1,7 +1,9 @@
 //! Filesystem operations scoped to the receiver's opened destination directories.
 
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, File, Metadata, OpenOptions, TryLockError};
+#[cfg(unix)]
+use std::fs::TryLockError;
+use std::fs::{self, File, Metadata, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -13,7 +15,7 @@ pub(super) const BUSY: &str =
 const CHANGED: &str = "the destination changed after the transfer was planned; send it again to review the new file";
 
 /// A directory opened without following aliases that redirect traversal, together with
-/// its opened ancestors. On Windows the handles deny write and delete sharing. On Linux child
+/// its opened ancestors. On Windows the handles deny delete sharing. On Linux child
 /// operations are relative to the opened directory descriptor.
 #[derive(Debug)]
 pub(crate) struct Directory {
@@ -40,10 +42,13 @@ impl Directory {
             use std::os::windows::fs::OpenOptionsExt;
             use windows_sys::Win32::Storage::FileSystem::{
                 FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+                FILE_SHARE_WRITE, FILE_TRAVERSE,
             };
+            // Windows exempts attribute-only handles from sharing checks. Request
+            // traversal access so omitting FILE_SHARE_DELETE actually pins the name.
             options
-                .access_mode(FILE_READ_ATTRIBUTES)
-                .share_mode(FILE_SHARE_READ)
+                .access_mode(FILE_READ_ATTRIBUTES | FILE_TRAVERSE)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
                 .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
         }
         #[cfg(unix)]
@@ -57,11 +62,15 @@ impl Directory {
         }
         let file = options.open(path)?;
         let md = file.metadata()?;
-        if is_redirect(&md) || !md.is_dir() {
+        if fsio::handle_redirects(&file, &md)? || !md.is_dir() {
             return Err(unsafe_path());
         }
         let path = if cfg!(windows) {
-            fs::canonicalize(path)?
+            let path = fs::canonicalize(path)?;
+            if parent.as_ref().is_some_and(|parent| path.parent() != Some(parent.canonical_path())) {
+                return Err(unsafe_path());
+            }
+            path
         } else if let Some(parent) = &parent {
             parent.path.join(path.file_name().ok_or_else(unsafe_path)?)
         } else {
@@ -155,7 +164,10 @@ fn reserved(name: &OsStr) -> bool {
 }
 
 fn unsafe_path() -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, "receive path is a link, reparse point, or unsupported file type")
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "receive path redirects to another location or has an unsupported file type",
+    )
 }
 
 fn no_follow() -> OpenOptions {
@@ -174,22 +186,9 @@ fn no_follow() -> OpenOptions {
     options
 }
 
-fn is_redirect(md: &Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-        md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-    }
-    #[cfg(unix)]
-    {
-        md.file_type().is_symlink()
-    }
-}
-
 pub(super) fn metadata(path: &Path) -> io::Result<Option<Metadata>> {
     match fs::symlink_metadata(path) {
-        Ok(md) if !is_redirect(&md) && (md.is_dir() || md.is_file()) => Ok(Some(md)),
+        Ok(md) if (md.is_dir() || md.is_file()) && !fsio::metadata_redirects(path, &md)? => Ok(Some(md)),
         Ok(_) => Err(unsafe_path()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
@@ -241,8 +240,12 @@ fn open_attributes(path: &Path, write: bool) -> io::Result<File> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::{FILE_READ_ATTRIBUTES, FILE_WRITE_ATTRIBUTES};
-        options.access_mode(FILE_READ_ATTRIBUTES | if write { FILE_WRITE_ATTRIBUTES } else { 0 });
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_WRITE_ATTRIBUTES,
+        };
+        options
+            .access_mode(FILE_READ_ATTRIBUTES | if write { FILE_WRITE_ATTRIBUTES } else { 0 })
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
     }
     #[cfg(unix)]
     {
@@ -269,7 +272,7 @@ pub(super) struct Stamp {
 impl Stamp {
     fn from_file(file: &File) -> io::Result<Self> {
         let md = file.metadata()?;
-        if is_redirect(&md) || !md.is_file() {
+        if !md.is_file() || fsio::handle_redirects(file, &md)? {
             return Err(unsafe_path());
         }
         let (id, change, _) = file_id(file)?;
@@ -329,27 +332,112 @@ pub(super) fn final_path(path: PathBuf) -> io::Result<PathBuf> {
 }
 
 pub(super) fn open_temp(path: &Path, write: bool, create_new: bool) -> io::Result<File> {
-    let file = no_follow().read(true).write(write).create_new(create_new).open(path)?;
+    let open = || no_follow().read(true).write(write).create_new(create_new).open(path);
+    #[cfg(windows)]
+    let file = match open() {
+        Err(e) if write && !create_new && e.kind() == io::ErrorKind::PermissionDenied => {
+            // An interruption between applying the read-only flag and publishing a
+            // part can leave that flag on the file we need to resume.
+            let attrs = open_attributes(path, true)?;
+            check_temp(&attrs)?;
+            if clear_readonly(&attrs)?.is_none() {
+                return Err(e);
+            }
+            drop(attrs);
+            open()?
+        }
+        result => result?,
+    };
+    #[cfg(unix)]
+    let file = open()?;
     check_temp(&file)?;
     Ok(file)
 }
 
-fn check_temp(file: &File) -> io::Result<()> {
+fn check_temp(file: &File) -> io::Result<[u64; 2]> {
     let md = file.metadata()?;
-    if is_redirect(&md) || !md.is_file() || file_id(file)?.2 != 1 {
+    if !md.is_file() || fsio::handle_redirects(file, &md)? {
         return Err(unsafe_path());
     }
-    Ok(())
+    let (id, _, links) = file_id(file)?;
+    if links != 1 {
+        return Err(unsafe_path());
+    }
+    Ok(id)
 }
 
 pub(super) fn remove_temp(path: &Path) -> io::Result<()> {
-    if let Some(md) = metadata(path)? {
-        if !md.is_file() {
-            return Err(unsafe_path());
-        }
-        fsio::remove_if_exists(path)?;
+    #[cfg(windows)]
+    {
+        fsio::retry_replace(path, || match open_for_delete(path, false) {
+            Ok(file) => {
+                check_temp(&file)?;
+                let readonly = clear_readonly(&file)?;
+                if let Err(e) = delete_on_close(&file) {
+                    if let Some(original) = readonly {
+                        file.set_permissions(original)?;
+                    }
+                    return Err(e);
+                }
+                Ok(())
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        })
     }
-    Ok(())
+    #[cfg(unix)]
+    {
+        if let Some(md) = metadata(path)? {
+            if !md.is_file() {
+                return Err(unsafe_path());
+            }
+            fsio::remove_if_exists(path)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn open_for_delete(path: &Path, create: bool) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_READ_ATTRIBUTES, FILE_WRITE_ATTRIBUTES};
+    no_follow()
+        .write(true)
+        .access_mode(FILE_READ_ATTRIBUTES | DELETE | if create { 0 } else { FILE_WRITE_ATTRIBUTES })
+        .share_mode(0)
+        .create(create)
+        .open(path)
+}
+
+#[cfg(windows)]
+fn delete_on_close(file: &File) -> io::Result<()> {
+    use std::{mem, os::windows::io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
+    };
+    let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+    // SAFETY: the handle remains open and info is valid for the duration of the call.
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfo,
+            (&raw const info).cast(),
+            mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    };
+    if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+
+fn clear_readonly(file: &File) -> io::Result<Option<fs::Permissions>> {
+    let original = file.metadata()?.permissions();
+    if !original.readonly() {
+        return Ok(None);
+    }
+    let mut writable = original.clone();
+    #[allow(clippy::permissions_set_readonly_false)]
+    writable.set_readonly(false);
+    file.set_permissions(writable)?;
+    Ok(Some(original))
 }
 
 /// An OS lock is released when a process exits. If its name survives an abrupt exit,
@@ -357,6 +445,7 @@ pub(super) fn remove_temp(path: &Path) -> io::Result<()> {
 pub(super) struct Claim {
     path: PathBuf,
     file: File,
+    #[cfg(unix)]
     id: [u64; 2],
 }
 
@@ -364,29 +453,32 @@ impl Claim {
     pub(super) fn take(path: &Path) -> io::Result<Self> {
         let name = path.file_name().ok_or_else(unsafe_path)?;
         let path = path.with_file_name(pathutil::receive_lock_name(name));
-        let file = no_follow().read(true).write(true).create(true).truncate(false).open(&path).map_err(|e| {
-            if cfg!(windows) && matches!(e.raw_os_error(), Some(32 | 33 | 303)) {
-                io::Error::new(io::ErrorKind::ResourceBusy, BUSY)
-            } else {
-                e
+        #[cfg(windows)]
+        {
+            let file = claim_windows(|| open_for_delete(&path, true))?;
+            check_temp(&file)?;
+            Ok(Self { path, file })
+        }
+        #[cfg(unix)]
+        {
+            let file = no_follow().read(true).write(true).create(true).truncate(false).open(&path)?;
+            let id = check_temp(&file)?;
+            match file.try_lock() {
+                Ok(()) => {}
+                Err(TryLockError::WouldBlock) => return Err(io::Error::new(io::ErrorKind::ResourceBusy, BUSY)),
+                Err(TryLockError::Error(e)) => return Err(e),
             }
-        })?;
-        check_temp(&file)?;
-        match file.try_lock() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => return Err(io::Error::new(io::ErrorKind::ResourceBusy, BUSY)),
-            Err(TryLockError::Error(e)) => return Err(e),
+            let claim = Self { path, file, id };
+            // An opener may have waited on the inode that the prior owner just unlinked.
+            // Accept only the inode currently visible at the lock path.
+            if !claim.current()? {
+                return Err(io::Error::new(io::ErrorKind::ResourceBusy, BUSY));
+            }
+            Ok(claim)
         }
-        let id = file_id(&file)?.0;
-        let claim = Self { path, file, id };
-        // An opener may have waited on the inode that the prior owner just unlinked.
-        // Accept only the inode currently visible at the lock path.
-        if !claim.current()? {
-            return Err(io::Error::new(io::ErrorKind::ResourceBusy, BUSY));
-        }
-        Ok(claim)
     }
 
+    #[cfg(unix)]
     fn current(&self) -> io::Result<bool> {
         match open_attributes(&self.path, false) {
             Ok(file) => Ok(file_id(&file)?.0 == self.id),
@@ -396,47 +488,70 @@ impl Claim {
     }
 }
 
-impl Drop for Claim {
-    fn drop(&mut self) {
-        if self.current().is_ok_and(|current| current) {
-            let _ = fsio::remove_if_exists(&self.path);
+#[cfg(windows)]
+fn claim_windows(open: impl Fn() -> io::Result<File>) -> io::Result<File> {
+    // A file that is already marked for deletion can report ACCESS_DENIED while its
+    // handle finishes closing. Retry it briefly and preserve real permission errors.
+    let mut backoff = [5, 15, 40].into_iter();
+    loop {
+        match open() {
+            Err(e) if matches!(e.raw_os_error(), Some(32 | 33 | 303)) => {
+                return Err(io::Error::new(io::ErrorKind::ResourceBusy, BUSY));
+            }
+            Err(e) if e.raw_os_error() == Some(5) => match backoff.next() {
+                Some(ms) => std::thread::sleep(std::time::Duration::from_millis(ms)),
+                None => return Err(e),
+            },
+            result => return result,
         }
-        let _ = self.file.unlock();
     }
 }
 
-pub(super) fn commit(part: &Path, file: &File, dst: &Path, expected: Option<Stamp>, readonly: bool) -> io::Result<()> {
-    replace_destination(part, file, dst, expected, |part, dst, exists| {
-        if exists { fsio::replace_file(part, dst) } else { fsio::publish_new_file(part, dst) }
-    })?;
-    if readonly {
-        let set = file.metadata().and_then(|md| {
-            let mut permissions = md.permissions();
-            permissions.set_readonly(true);
-            file.set_permissions(permissions)
-        });
-        if let Err(e) = set {
-            log::warn!("{}: cannot set read-only permissions: {e}", dst.display());
+impl Drop for Claim {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        // The exclusive handle marks its own file for deletion. The OS drops the
+        // claim and removes the name when this handle closes.
+        if let Err(e) = delete_on_close(&self.file) {
+            log::warn!("{}: cannot remove transfer lock: {e}", self.path.display());
+        }
+        #[cfg(unix)]
+        {
+            if self.current().is_ok_and(|current| current) {
+                let _ = fsio::remove_if_exists(&self.path);
+            }
+            let _ = self.file.unlock();
         }
     }
-    Ok(())
+}
+
+pub(super) fn commit(part: &Path, file: File, dst: &Path, expected: Option<Stamp>, readonly: bool) -> io::Result<()> {
+    replace_destination(part, file, dst, expected, readonly, |part, dst, exists| {
+        if exists { fsio::replace_file(part, dst) } else { fsio::publish_new_file(part, dst) }
+    })
 }
 
 fn replace_destination(
     part: &Path,
-    file: &File,
+    file: File,
     dst: &Path,
     expected: Option<Stamp>,
+    readonly: bool,
     replace: impl Fn(&Path, &Path, bool) -> io::Result<()>,
 ) -> io::Result<()> {
-    let part_id = file_id(file)?.0;
+    let part_id = check_temp(&file)?;
+    #[cfg(windows)]
+    let part_permissions = readonly.then(|| set_received_readonly(&file, dst)).flatten();
+    // FAT and some SMB servers require the source to have no open handles at rename.
+    // Recheck the part's identity on each attempt, then close that handle too.
+    #[cfg(windows)]
+    drop(file);
     let mut checked = expected;
     let mut old_permissions = None;
     let result = fsio::retry_replace(dst, || {
         revalidate(dst, checked)?;
         let actual_part = open_attributes(part, false)?;
-        check_temp(&actual_part)?;
-        if file_id(&actual_part)?.0 != part_id {
+        if check_temp(&actual_part)? != part_id {
             return Err(unsafe_path());
         }
         drop(actual_part);
@@ -445,13 +560,8 @@ fn replace_destination(
             if Some(Stamp::from_file(&old)?) != checked || file_id(&old)?.2 != 1 {
                 return Err(unsafe_path());
             }
-            let original = old.metadata()?.permissions();
-            let mut writable = original.clone();
-            #[allow(clippy::permissions_set_readonly_false)]
-            writable.set_readonly(false);
-            old.set_permissions(writable)?;
             let original_stamp = checked.expect("read-only destination");
-            old_permissions = Some((original_stamp.id, original));
+            old_permissions = clear_readonly(&old)?.map(|perm| (original_stamp.id, perm));
             drop(old);
             checked = Stamp::read(dst)?;
             if checked.is_none_or(|stamp| {
@@ -463,27 +573,76 @@ fn replace_destination(
         replace(part, dst, checked.is_some())
     });
     if let Err(e) = result {
-        if let Some((id, permissions)) = old_permissions {
-            let restored = (|| {
-                let old = open_attributes(dst, true)?;
-                if Stamp::from_file(&old)?.id != id {
-                    return Err(io::Error::new(io::ErrorKind::AlreadyExists, CHANGED));
-                }
-                old.set_permissions(permissions)
-            })();
-            restored.map_err(|restore| io::Error::other(format!("{e}; restore permissions: {restore}")))?;
-        }
+        let restore_dst = old_permissions.map_or(Ok(()), |(id, perm)| restore_permissions(dst, id, perm));
+        #[cfg(windows)]
+        let restore_dst =
+            restore_dst.and(part_permissions.map_or(Ok(()), |perm| restore_permissions(part, part_id, perm)));
+        restore_dst.map_err(|restore| io::Error::other(format!("{e}; restore permissions: {restore}")))?;
         return Err(e);
     }
+    #[cfg(unix)]
+    if readonly {
+        set_received_readonly(&file, dst);
+    }
     Ok(())
+}
+
+fn set_received_readonly(file: &File, dst: &Path) -> Option<fs::Permissions> {
+    let set = file.metadata().and_then(|md| {
+        let original = md.permissions();
+        let mut permissions = original.clone();
+        permissions.set_readonly(true);
+        file.set_permissions(permissions)?;
+        Ok(original)
+    });
+    match set {
+        Ok(permissions) => Some(permissions),
+        Err(e) => {
+            log::warn!("{}: cannot set read-only permissions: {e}", dst.display());
+            None
+        }
+    }
+}
+
+fn restore_permissions(path: &Path, id: [u64; 2], permissions: fs::Permissions) -> io::Result<()> {
+    let file = open_attributes(path, true)?;
+    if check_temp(&file)? != id {
+        return Err(io::Error::new(io::ErrorKind::AlreadyExists, CHANGED));
+    }
+    file.set_permissions(permissions)
 }
 
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+    use std::os::windows::fs::OpenOptionsExt;
 
     #[test]
-    fn failed_replacement_restores_readonly() {
+    fn directory_anchors_share_writes_and_deny_rename() {
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ADD_FILE, FILE_FLAG_BACKUP_SEMANTICS, FILE_WRITE_ATTRIBUTES,
+        };
+        let root = std::env::temp_dir().join(format!("tailpipe-anchor-{}", std::process::id()));
+        let child = root.join("child");
+        let renamed = root.join("renamed");
+        fs::create_dir_all(&child).unwrap();
+        let dir = Directory::root(&child).unwrap();
+        for path in [&root, &child] {
+            let write = OpenOptions::new()
+                .access_mode(FILE_ADD_FILE | FILE_WRITE_ATTRIBUTES)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(path)
+                .unwrap();
+            drop(write);
+        }
+        assert!(fs::rename(&child, &renamed).is_err());
+        drop(dir);
+        fs::rename(&child, &renamed).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn replacement_closes_part_before_renaming_and_restores_permissions_on_error() {
         let root = std::env::temp_dir().join(format!("tailpipe-replace-readonly-{}", std::process::id()));
         fs::create_dir_all(&root).unwrap();
         let part = root.join("part");
@@ -493,16 +652,56 @@ mod tests {
         fsio::set_readonly(&dst, true).unwrap();
         let original = Stamp::read(&dst).unwrap();
         let file = open_temp(&part, true, false).unwrap();
-        let result = replace_destination(&part, &file, &dst, original, |_, dst, exists| {
+        let result = replace_destination(&part, file, &dst, original, true, |part, dst, exists| {
             assert!(exists);
             assert!(!fs::metadata(dst).unwrap().permissions().readonly());
+            let exclusive_part = OpenOptions::new().read(true).share_mode(0).open(part).unwrap();
+            assert!(exclusive_part.metadata().unwrap().permissions().readonly());
             Err(io::Error::other("injected move failure"))
         });
         assert_eq!(result.unwrap_err().to_string(), "injected move failure");
         assert_eq!(fs::read(&dst).unwrap(), b"old");
         assert!(fs::metadata(&dst).unwrap().permissions().readonly());
+        assert!(!fs::metadata(&part).unwrap().permissions().readonly());
         fsio::set_readonly(&dst, false).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn interrupted_readonly_part_can_be_resumed_and_removed() {
+        let root = std::env::temp_dir().join(format!("tailpipe-readonly-part-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let part = root.join("part");
+        fs::write(&part, b"data").unwrap();
+        fsio::set_readonly(&part, true).unwrap();
+        let resumed = open_temp(&part, true, false).unwrap();
+        assert!(!resumed.metadata().unwrap().permissions().readonly());
+        drop(resumed);
+        fsio::set_readonly(&part, true).unwrap();
+        remove_temp(&part).unwrap();
+        assert!(!part.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn claim_retries_pending_deletion_and_preserves_permission_errors() {
+        use std::cell::Cell;
+        let root = std::env::temp_dir().join(format!("tailpipe-claim-retry-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let lock = root.join("lock");
+        let attempts = Cell::new(0);
+        let file = claim_windows(|| {
+            attempts.set(attempts.get() + 1);
+            if attempts.get() == 1 { Err(io::Error::from_raw_os_error(5)) } else { open_for_delete(&lock, true) }
+        })
+        .unwrap();
+        assert_eq!(attempts.get(), 2);
+        assert_eq!(claim_windows(|| open_for_delete(&lock, true)).unwrap_err().kind(), io::ErrorKind::ResourceBusy);
+        delete_on_close(&file).unwrap();
         drop(file);
+        assert!(!lock.exists());
+        let denied = claim_windows(|| Err(io::Error::from_raw_os_error(5))).unwrap_err();
+        assert_eq!(denied.kind(), io::ErrorKind::PermissionDenied);
         fs::remove_dir_all(root).unwrap();
     }
 }

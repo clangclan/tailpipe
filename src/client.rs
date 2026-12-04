@@ -1,15 +1,15 @@
 //! `tailpipe-cli push` / `tailpipe-cli pull`: the client side. The client always opens the control and
 //! data connections; `Op` decides which side sends the files.
 
-use anyhow::{Context, Result, bail};
-use std::net::{SocketAddr, TcpStream};
+use anyhow::{Context, Result, bail, ensure};
+use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::abort::{Abort, Slot};
 use crate::auth;
-use crate::config::Config;
+use crate::config::{Config, MIN_POOL_SLABS};
 use crate::conflict::OnConflict;
 use crate::conns::{Dialer, RecvConns, SendConns};
 use crate::control::Control;
@@ -56,11 +56,11 @@ impl Options {
     /// adapt its zstd level. Automatic mode (`transfer.auto`) first chooses the session
     /// parameters from the stored measurement (design auto-tune §4); the per-run overrides
     /// apply on top either way.
-    fn apply(&self, cfg: &Config, host: &str, push: bool) -> Result<(Config, bool)> {
+    fn apply(&self, cfg: &Config, host: &str, addr: IpAddr, push: bool) -> Result<(Config, bool)> {
         let mut c = cfg.clone();
         let adaptive = c.transfer.auto && {
             let store = tune::Store::open(&self.tuning_store.clone().unwrap_or_else(tune::Store::default_path));
-            let profile = store.get(host);
+            let profile = store.get_for_peer(host, addr);
             let mut p = tune::choose(profile.as_ref(), push, &c.transfer);
             // An explicit level is kept fixed; an explicit slab keeps the pools' memory.
             if let Some(v) = self.zstd_level {
@@ -68,7 +68,7 @@ impl Options {
                 p.adaptive = false;
             }
             if let Some(v) = self.slab_mib {
-                tune::refit_pools(&mut p, v, c.transfer.memory_budget_mib);
+                tune::refit_pools(&mut p, v, c.transfer.memory_budget_mib)?;
             }
             if let Some(v) = self.streams {
                 p.streams = v;
@@ -169,11 +169,11 @@ impl std::error::Error for ServerUnverified {}
 fn handshake(
     cfg: &Config,
     host: &str,
+    addr: SocketAddr,
     hello: Hello,
     ab: &Abort,
-) -> Result<(TcpStream, SocketAddr, HelloAck, Duration)> {
+) -> Result<(TcpStream, HelloAck, Duration)> {
     let psk = cfg.psk_bytes()?;
-    let addr: SocketAddr = net::resolve_peer(host, cfg.port, cfg.dev.allow_loopback)?;
     let started = Instant::now();
     let mut s = net::connect_abortable(addr, cfg.transfer.socket_buf(), Duration::from_secs(10), ab)?;
     let connect_time = started.elapsed();
@@ -184,7 +184,12 @@ fn handshake(
     ab.deregister(Slot::Handshake);
     check_cancelled(ab)?;
     let ack = res?;
-    Ok((s, addr, ack, connect_time))
+    Ok((s, ack, connect_time))
+}
+
+pub(crate) fn peer_address(cfg: &Config, host: &str) -> Result<SocketAddr> {
+    cfg.psk_bytes()?;
+    net::resolve_peer(host, cfg.port, cfg.dev.allow_loopback)
 }
 
 fn authenticate(s: &mut TcpStream, psk: &[u8], host: &str, addr: SocketAddr, hello: Hello) -> Result<HelloAck> {
@@ -225,7 +230,6 @@ pub(crate) struct Opened {
     pub ctrl: Control,
     pub dialer: Dialer,
     pub ack: HelloAck,
-    pub addr: SocketAddr,
     /// How long the TCP connect of the control connection took (a rough RTT).
     pub connect_time: Duration,
 }
@@ -236,14 +240,15 @@ pub(crate) struct Opened {
 pub(crate) fn open(
     cfg: &Config,
     host: &str,
+    addr: SocketAddr,
     hello: Hello,
     abort: &Abort,
     busy_retry: Option<Duration>,
 ) -> Result<Opened> {
     let t = &cfg.transfer;
     let mut first_busy: Option<Instant> = None;
-    let (s, addr, ack, connect_time) = loop {
-        match handshake(cfg, host, hello.clone(), abort) {
+    let (s, ack, connect_time) = loop {
+        match handshake(cfg, host, addr, hello.clone(), abort) {
             Err(e)
                 if e.downcast_ref::<Refused>().is_some_and(|r| r.status == status::BUSY)
                     && busy_retry.is_some_and(|w| first_busy.get_or_insert_with(Instant::now).elapsed() < w) =>
@@ -261,10 +266,18 @@ pub(crate) fn open(
     check_cancelled(abort)?;
     let ctrl = Control::spawn(s, abort.clone(), Duration::from_secs(t.heartbeat_timeout_s))?;
     let dialer = Dialer { addr, session_id: ack.session_id, sockbuf: t.socket_buf(), abort: abort.clone() };
-    Ok(Opened { ctrl, dialer, ack, addr, connect_time })
+    Ok(Opened { ctrl, dialer, ack, connect_time })
 }
 
-fn connect(cfg: &Config, host: &str, operation: u8, remote: &str, opts: &Options, flags: u32) -> Result<Connected> {
+fn connect(
+    cfg: &Config,
+    host: &str,
+    addr: SocketAddr,
+    operation: u8,
+    remote: &str,
+    opts: &Options,
+    flags: u32,
+) -> Result<Connected> {
     let abort = opts.abort.clone().unwrap_or_default();
     check_cancelled(&abort)?;
     let ui = opts.ui.unwrap_or(Ui::Console);
@@ -279,13 +292,20 @@ fn connect(cfg: &Config, host: &str, operation: u8, remote: &str, opts: &Options
         namespace: String::new(),
         path: remote.to_string(),
     };
-    let Opened { ctrl, dialer, ack, addr, .. } = open(cfg, host, hello, &abort, opts.busy_retry)?;
+    let Opened { ctrl, dialer, ack, .. } = open(cfg, host, addr, hello, &abort, opts.busy_retry)?;
+    let mut transfer = t.clone();
+    if t.auto {
+        let cap = tune::pool_capacity(ack.slab_size as usize, t.memory_budget_mib);
+        ensure!(cap >= MIN_POOL_SLABS, "the peer's slab size exceeds the local slab pool budget");
+        transfer.max_pool_slabs_tx = t.max_pool_slabs_tx.min(cap);
+        transfer.max_pool_slabs_rx = t.max_pool_slabs_rx.min(cap);
+    }
     let params = Params {
         slab: ack.slab_size as usize,
         streams: ack.streams,
         zstd_level: t.zstd_level as i32,
         adaptive_zstd: None,
-        t: t.clone(),
+        t: transfer,
         ui,
         label: if operation == op::PUSH { "push".into() } else { "pull".into() },
         stats: opts.stats.clone().unwrap_or_default(),
@@ -299,8 +319,9 @@ fn connect(cfg: &Config, host: &str, operation: u8, remote: &str, opts: &Options
 /// Upload `source` (file or folder; trailing separator = folder contents) to `remote_dir`
 /// below the server's shared folder.
 pub fn push(cfg: &Config, source: &str, host: &str, remote_dir: &str, opts: &Options) -> Result<Summary> {
-    let (cfg, adaptive) = opts.apply(cfg, host, true)?;
     check_cancelled(&opts.abort.clone().unwrap_or_default())?;
+    let addr = peer_address(cfg, host)?;
+    let (cfg, adaptive) = opts.apply(cfg, host, addr.ip(), true)?;
     let (src, contents_only) = pathutil::local_source(source)?;
     let en = manifest::enumerate(&src, contents_only)?;
     for w in &en.warnings {
@@ -316,7 +337,7 @@ pub fn push(cfg: &Config, source: &str, host: &str, remote_dir: &str, opts: &Opt
     if adaptive {
         flags |= client_flag::ADAPTIVE_ZSTD;
     }
-    let mut c = connect(&cfg, host, op::PUSH, remote_dir, opts, flags)?;
+    let mut c = connect(&cfg, host, addr, op::PUSH, remote_dir, opts, flags)?;
     if adaptive {
         c.params.adaptive_zstd = Some(tune::AUTO_MAX_LEVEL.max(cfg.transfer.zstd_level));
     }
@@ -335,14 +356,16 @@ pub fn push(cfg: &Config, source: &str, host: &str, remote_dir: &str, opts: &Opt
 
 /// Download `remote` (file or folder below the server's shared folder) into `local_dir`.
 pub fn pull(cfg: &Config, host: &str, remote: &str, local_dir: &str, opts: &Options) -> Result<Summary> {
-    let (cfg, adaptive) = opts.apply(cfg, host, false)?;
+    check_cancelled(&opts.abort.clone().unwrap_or_default())?;
+    let addr = peer_address(cfg, host)?;
+    let (cfg, adaptive) = opts.apply(cfg, host, addr.ip(), false)?;
     let dir = PathBuf::from(local_dir);
     std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
     let base = crate::receiver::ReceiveDirectory::root(&dir).with_context(|| format!("open {}", dir.display()))?;
     // The server is the sender: the flag lets it adapt (an old server ignores it and keeps
     // the requested starting level).
     let flags = if adaptive { client_flag::ADAPTIVE_ZSTD } else { 0 };
-    let c = connect(&cfg, host, op::PULL, remote, opts, flags)?;
+    let c = connect(&cfg, host, addr, op::PULL, remote, opts, flags)?;
     let mode = RecvConflicts::Local(opts.on_conflict.clone());
     let res = crate::receiver::run_at(&c.ctrl, RecvConns::Dial(c.dialer), base, &c.params, &c.abort, mode);
     session::close(c.ctrl, &res);
@@ -381,7 +404,8 @@ pub fn list(cfg: &Config, host: &str, path: &str) -> Result<Listing> {
         namespace: String::new(),
         path: path.to_string(),
     };
-    let (mut s, addr, ack, _) = handshake(cfg, host, hello, &Abort::new())?;
+    let addr = peer_address(cfg, host)?;
+    let (mut s, ack, _) = handshake(cfg, host, addr, hello, &Abort::new())?;
     let mut entries = Vec::new();
     let mut total = None;
     let mut messages = 0usize;
@@ -433,6 +457,7 @@ mod tests {
     use crate::tune::{CpuProfile, Profile, Store};
 
     const HOST: &str = "test-peer";
+    const IP: IpAddr = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
 
     /// A store with a fast-LAN measurement of `HOST` (-> 16 MiB slabs, 6 streams, level 6).
     fn setup(name: &str) -> (Config, PathBuf) {
@@ -459,11 +484,11 @@ mod tests {
     fn automatic_mode_without_overrides() {
         let (cfg, store) = setup("auto");
         let opts = Options { tuning_store: Some(store.clone()), ..Default::default() };
-        let (c, adaptive) = opts.apply(&cfg, HOST, true).unwrap();
+        let (c, adaptive) = opts.apply(&cfg, "TEST-PEER", IP, true).unwrap();
         assert!(adaptive);
         let t = &c.transfer;
         assert_eq!((t.slab_size_mib, t.data_streams, t.zstd_level), (16, 6, 6));
-        assert_eq!((t.max_pool_slabs_tx, t.max_pool_slabs_rx), (16, 16));
+        assert_eq!((t.max_pool_slabs_tx, t.max_pool_slabs_rx), (15, 15));
         let _ = std::fs::remove_dir_all(store.parent().unwrap());
     }
 
@@ -472,7 +497,7 @@ mod tests {
         let (cfg, store) = setup("level");
         let opts = Options { zstd_level: Some(3), tuning_store: Some(store.clone()), ..Default::default() };
         for push in [true, false] {
-            let (c, adaptive) = opts.apply(&cfg, HOST, push).unwrap();
+            let (c, adaptive) = opts.apply(&cfg, HOST, IP, push).unwrap();
             assert_eq!(c.transfer.zstd_level, 3, "push {push}");
             assert!(!adaptive, "an explicit level stays fixed (push {push})");
             // The rest is still automatic.
@@ -484,19 +509,25 @@ mod tests {
     #[test]
     fn a_slab_override_refits_the_pools() {
         let (cfg, store) = setup("slab");
-        // 16 x 16 MiB chosen; with 1 MiB slabs the same memory is 256 slabs.
+        // 15 x 16 MiB chosen; with 1 MiB slabs the same memory is 240 slabs.
         let opts = Options { slab_mib: Some(1), tuning_store: Some(store.clone()), ..Default::default() };
-        let (c, adaptive) = opts.apply(&cfg, HOST, true).unwrap();
+        let (c, adaptive) = opts.apply(&cfg, HOST, IP, true).unwrap();
         assert!(adaptive);
         let t = &c.transfer;
-        assert_eq!((t.slab_size_mib, t.max_pool_slabs_tx, t.max_pool_slabs_rx), (1, 256, 256));
+        assert_eq!((t.slab_size_mib, t.max_pool_slabs_tx, t.max_pool_slabs_rx), (1, 240, 240));
         // Manual mode keeps the configured pools.
         let mut manual = cfg.clone();
         manual.transfer.auto = false;
-        let (c, adaptive) = opts.apply(&manual, HOST, true).unwrap();
+        let (c, adaptive) = opts.apply(&manual, HOST, IP, true).unwrap();
         assert!(!adaptive);
         let t = &c.transfer;
         assert_eq!((t.slab_size_mib, t.max_pool_slabs_tx, t.max_pool_slabs_rx), (1, 64, 96));
+        let opts = Options { slab_mib: Some(16), ..opts };
+        assert_eq!(opts.apply(&cfg, HOST, IP, true).unwrap().0.transfer.slab_size_mib, 16);
+        let mut limited = cfg;
+        limited.transfer.memory_budget_mib = 64;
+        let err = opts.apply(&limited, HOST, IP, true).unwrap_err();
+        assert!(err.to_string().contains("transfer.memory_budget_mib = 64"), "{err:#}");
         let _ = std::fs::remove_dir_all(store.parent().unwrap());
     }
 }

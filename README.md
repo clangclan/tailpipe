@@ -144,7 +144,8 @@
 업데이트할 때 참고할 점은 다음과 같습니다.
 
 - 연결 키, 공유 설정, 서비스와 방화벽 규칙은 그대로 둡니다.
-- 전송 중에는 버튼을 누를 수 없습니다.
+- 이 창에서 전송 중이면 업데이트 버튼이 비활성화됩니다. 다른 PC가 이 PC의 공유 서비스를 사용 중이면 설치가 보류되고 전송은 계속됩니다.
+- 0.4.0 이하의 공유 서비스는 진행 중인 전송을 설치기에 알려줄 수 없습니다. 이 버전에서 업데이트할 때는 양쪽 PC의 전송이 끝난 것을 확인한 뒤 Windows 서비스에서 Tailpipe를 중지하세요.
 - 릴리스 파일은 개발자의 키로 서명되어 있습니다. 서명이 맞지 않거나 받은 파일이 서명된 내용과 다르면 설치하지 않습니다.
 - 손으로 업데이트하려면 새 버전 `tailpipe.exe`를 실행합니다. "Tailpipe 업데이트" 화면이 뜹니다. 같거나 오래된 버전을 실행하면 설치된 Tailpipe가 열립니다.
 - 파일을 주고받는 PC들은 같은 버전으로 맞추세요.
@@ -196,6 +197,8 @@ tailpipe-cli service install|uninstall|start|stop|status   # Windows 서비스 (
 tailpipe-cli addrs                         # 이 PC의 Tailscale 주소
 tailpipe-cli bench HOST                    # HOST와의 속도와 이 PC의 압축 속도를 재서 저장 (약 9초)
 ```
+
+관리자 권한으로 `tailpipe-cli service install`을 실행하면 선택한 설정을 `C:\ProgramData\Tailpipe\tailpipe.toml`에 적용하고, 서비스는 `Program Files\Tailpipe`에 설치한 CLI를 사용합니다. 이후 공유 설정을 바꾸려면 설치된 설정을 수정하세요.
 
 측정 결과는 `%LOCALAPPDATA%\Tailpipe\tuning.json`에 기기별로 저장되고, 창 프로그램과 명령줄이 함께 씁니다.
 
