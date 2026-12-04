@@ -15,8 +15,10 @@ pub(super) const BUSY: &str =
 const CHANGED: &str = "the destination changed after the transfer was planned; send it again to review the new file";
 
 /// A directory opened without following aliases that redirect traversal, together with
-/// its opened ancestors. On Windows the handles deny delete sharing. On Linux child
-/// operations are relative to the opened directory descriptor.
+/// its opened ancestors up to the receive root. On Windows the handles deny delete
+/// sharing; folders above the receive root are checked while walking to it but not kept
+/// open, so other programs can still use them. On Linux child operations are relative to
+/// the opened directory descriptor.
 #[derive(Debug)]
 pub(crate) struct Directory {
     path: PathBuf,
@@ -28,31 +30,36 @@ impl Directory {
     pub(crate) fn root(path: &Path) -> io::Result<Arc<Self>> {
         let full = fs::canonicalize(path)?;
         let mut parents = full.ancestors().collect::<Vec<_>>();
-        let mut dir = Self::open(parents.pop().expect("absolute path has an ancestor"), None)?;
-        for parent in parents.into_iter().rev() {
-            dir = dir.subdir(parent.file_name().expect("non-root directory has a name"), false)?;
+        let top = parents.pop().expect("absolute path has an ancestor");
+        let mut dir = Self::open(top, None, parents.is_empty())?;
+        while let Some(parent) = parents.pop() {
+            dir = dir.child(parent.file_name().expect("non-root directory has a name"), false, parents.is_empty())?;
         }
-        Ok(dir)
+        // Release the transient ancestors: only the receive root and below stay pinned.
+        let root = Arc::try_unwrap(dir).map_err(|_| unsafe_path())?;
+        Ok(Arc::new(Self { _parent: None, ..root }))
     }
 
-    fn open(path: &Path, parent: Option<Arc<Self>>) -> io::Result<Arc<Self>> {
+    /// `pin` keeps other programs from renaming or deleting the directory while it is open.
+    fn open(path: &Path, parent: Option<Arc<Self>>, pin: bool) -> io::Result<Arc<Self>> {
         let mut options = no_follow();
         #[cfg(windows)]
         {
             use std::os::windows::fs::OpenOptionsExt;
             use windows_sys::Win32::Storage::FileSystem::{
-                FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
-                FILE_SHARE_WRITE, FILE_TRAVERSE,
+                FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+                FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
             };
             // Windows exempts attribute-only handles from sharing checks. Request
             // traversal access so omitting FILE_SHARE_DELETE actually pins the name.
             options
                 .access_mode(FILE_READ_ATTRIBUTES | FILE_TRAVERSE)
-                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | if pin { 0 } else { FILE_SHARE_DELETE })
                 .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
         }
         #[cfg(unix)]
         {
+            let _ = pin;
             use std::os::unix::fs::OpenOptionsExt;
             #[cfg(target_os = "linux")]
             let access = libc::O_PATH;
@@ -128,14 +135,18 @@ impl Directory {
     }
 
     pub(super) fn subdir(self: &Arc<Self>, name: &OsStr, create: bool) -> io::Result<Arc<Self>> {
+        self.child(name, create, true)
+    }
+
+    fn child(self: &Arc<Self>, name: &OsStr, create: bool, pin: bool) -> io::Result<Arc<Self>> {
         let path = self.path().join(name);
-        let dir = match Self::open(&path, Some(self.clone())) {
+        let dir = match Self::open(&path, Some(self.clone()), pin) {
             Err(e) if create && e.kind() == io::ErrorKind::NotFound => {
                 match fs::create_dir(&path) {
                     Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
                     _ => {}
                 }
-                Self::open(&path, Some(self.clone()))?
+                Self::open(&path, Some(self.clone()), pin)?
             }
             result => result?,
         };
@@ -370,6 +381,9 @@ pub(super) fn remove_temp(path: &Path) -> io::Result<()> {
     #[cfg(windows)]
     {
         fsio::retry_replace(path, || match open_for_delete(path, false) {
+            // Other programs may keep the temp file open (sync clients, indexers, backup
+            // tools). The identity check on this handle, not the share mode, decides what
+            // is deleted.
             Ok(file) => {
                 check_temp(&file)?;
                 let readonly = clear_readonly(&file)?;
@@ -397,29 +411,56 @@ pub(super) fn remove_temp(path: &Path) -> io::Result<()> {
     }
 }
 
+/// `create` claims a lock file with exclusive sharing; otherwise the file is opened to
+/// be deleted and other handles that allow deletion may stay open.
 #[cfg(windows)]
 fn open_for_delete(path: &Path, create: bool) -> io::Result<File> {
     use std::os::windows::fs::OpenOptionsExt;
-    use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_READ_ATTRIBUTES, FILE_WRITE_ATTRIBUTES};
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES,
+    };
     no_follow()
         .write(true)
         .access_mode(FILE_READ_ATTRIBUTES | DELETE | if create { 0 } else { FILE_WRITE_ATTRIBUTES })
-        .share_mode(0)
+        .share_mode(if create { 0 } else { FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE })
         .create(create)
         .open(path)
 }
 
+/// Mark the file for deletion when this handle closes. POSIX semantics free the name at
+/// that point even if other handles are still open, so the temp file can be created again.
 #[cfg(windows)]
 fn delete_on_close(file: &File) -> io::Result<()> {
     use std::{mem, os::windows::io::AsRawHandle};
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
+        FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO,
+        FILE_DISPOSITION_INFO_EX, FileDispositionInfo, FileDispositionInfoEx, SetFileInformationByHandle,
     };
-    let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
-    // SAFETY: the handle remains open and info is valid for the duration of the call.
+    let handle = file.as_raw_handle();
+    let posix =
+        FILE_DISPOSITION_INFO_EX { Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS };
+    // SAFETY: the handle remains open and each info is valid for the duration of its call.
     let ok = unsafe {
         SetFileInformationByHandle(
-            file.as_raw_handle(),
+            handle,
+            FileDispositionInfoEx,
+            (&raw const posix).cast(),
+            mem::size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
+        )
+    };
+    if ok != 0 {
+        return Ok(());
+    }
+    let e = io::Error::last_os_error();
+    // ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, ERROR_INVALID_PARAMETER: older Windows
+    // or file systems without POSIX deletion (FAT, some SMB servers).
+    if !matches!(e.raw_os_error(), Some(1 | 50 | 87)) {
+        return Err(e);
+    }
+    let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            handle,
             FileDispositionInfo,
             (&raw const info).cast(),
             mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
@@ -642,6 +683,36 @@ mod tests {
     }
 
     #[test]
+    fn anchors_pin_the_receive_root_and_below_but_not_its_ancestors() {
+        use windows_sys::Win32::Storage::FileSystem::{
+            DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+        let open_delete = |path: &Path| {
+            OpenOptions::new()
+                .access_mode(DELETE)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(path)
+        };
+        let above = std::env::temp_dir().join(format!("tailpipe-anchor-above-{}", std::process::id()));
+        let recv = above.join("recv");
+        fs::create_dir_all(&recv).unwrap();
+        // Another process already holds a folder above the receive root with delete access.
+        let held = open_delete(&above).unwrap();
+        let dir = Directory::root(&recv).unwrap();
+        let inner = dir.create_subtree("inner").unwrap();
+        drop(held);
+        drop(open_delete(&above).unwrap());
+        for pinned in [&recv, &recv.join("inner")] {
+            assert_eq!(open_delete(pinned).unwrap_err().raw_os_error(), Some(32), "{}", pinned.display());
+        }
+        drop(inner);
+        drop(dir);
+        drop(open_delete(&recv).unwrap());
+        fs::remove_dir_all(above).unwrap();
+    }
+
+    #[test]
     fn replacement_closes_part_before_renaming_and_restores_permissions_on_error() {
         let root = std::env::temp_dir().join(format!("tailpipe-replace-readonly-{}", std::process::id()));
         fs::create_dir_all(&root).unwrap();
@@ -678,6 +749,32 @@ mod tests {
         assert!(!resumed.metadata().unwrap().permissions().readonly());
         drop(resumed);
         fsio::set_readonly(&part, true).unwrap();
+        remove_temp(&part).unwrap();
+        assert!(!part.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn remove_temp_succeeds_while_another_handle_allows_delete() {
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE};
+        let root = std::env::temp_dir().join(format!("tailpipe-remove-shared-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let part = root.join("part");
+        fs::write(&part, b"data").unwrap();
+        // A sync client, indexer or backup tool reading the old temp file.
+        let other = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .open(&part)
+            .unwrap();
+        let started = std::time::Instant::now();
+        remove_temp(&part).unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_millis(200), "no sharing retries");
+        assert!(!part.exists());
+        // The name is free at once, so the receiver can create the temp file again.
+        let again = open_temp(&part, true, true).unwrap();
+        drop(again);
+        drop(other);
         remove_temp(&part).unwrap();
         assert!(!part.exists());
         fs::remove_dir_all(root).unwrap();
