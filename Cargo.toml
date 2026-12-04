@@ -58,6 +58,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Com",
     "Win32_System_Console",
     "Win32_Networking_WinSock",
+    "Win32_NetworkManagement_IpHelper",
 ] }
 mslnk = "0.1"
 winreg = "0.56"

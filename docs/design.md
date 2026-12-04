@@ -116,7 +116,9 @@ tailpipe-cli bench <HOST>                  # 대역폭(Op 4)·CPU 측정을 저�
   - GitHub 릴리스의 `latest/download/tailpipe-update.json`과 그 버전의 `.sig`를 받는다. API는 쓰지 않는다.
   - 서명은 Ed25519로, `"Tailpipe update v1\0"` + json 바이트에 대해 확인한다. 공개 키는 `update::RELEASE_KEY`이다.
   - 서명이 맞고 더 새 버전이면 상단 바에 업데이트 버튼을 띄운다.
-  - 버튼을 누르면 두 exe를 `%LOCALAPPDATA%\Tailpipe\update\<버전>\`에 받아 크기와 SHA-256을 확인한다. 그다음 받은 `tailpipe.exe`로 `admin install --plan`(`update: true`)을 UAC 한 번으로 실행하고, 설치된 새 exe를 띄운 뒤 창을 닫는다.
+  - 버튼을 누르면 릴리스를 `%LOCALAPPDATA%\Tailpipe\update-requests\request-<임의>\release\`에 받아 크기와 SHA-256을 확인한다. 그다음 설치된 `tailpipe.exe admin update --staging <폴더>`를 UAC 한 번으로 실행한다. 이 프로세스는 설치 잠금을 잡고 서명을 다시 검증해 두 exe를 `%ProgramFiles%\Tailpipe\.tailpipe-update-<임의>\`(관리자·SYSTEM만 쓰기)로 복사한 뒤, 그 안의 새 `tailpipe.exe admin install-staged --stage <폴더>`를 실행해 결과(`install.result.json`)를 전한다. 설치 단계는 새 exe가 하므로 새 버전이 설치 단계를 바꿀 수 있다. `install-staged`는 이후 모든 버전이 유지한다. 끝나면 설치된 새 exe를 띄우고 창을 닫는다.
+  - 공유 서비스는 쓰는 PC가 없을 때만 멈춘다: 사용자 제어 `STOP_IF_IDLE`, 이것을 모르는 0.4.0 이하 서비스는 서비스 프로세스의 ESTABLISHED TCP 연결이 없을 때 보통 중지. 쓰는 중이면 업데이트하지 않는다. 중지한 뒤 실패하면 옛 exe(`.old`)와 옛 서비스로 되돌리고, 설치된 앱 목록의 버전은 마지막에 써서 다시 시도할 수 있다.
+  - 0.3.0은 `admin install --plan`을 받은 새 exe로 실행했고 `%LOCALAPPDATA%\Tailpipe\update\<버전>\`에 받았다. 그 경로도 같은 업데이트 단계를 거친다. 옛 받은 폴더는 창이 시작할 때 지운다.
   - 릴리스는 서명 키가 있는 PC에서 `tools/release.ps1`로 만든다. 키를 GitHub에 두지 않는다.
 - 전송 현황 창(`src/gui/status_window.rs`, `history.rs`): 상단 바 버튼으로 여는 별도 OS 창. 1초마다 진행 중인 작업의 누적 값 차이를 더해 최근 5분을 그린다. 네트워크 = 보내는 쪽 TCP 보낸 바이트(받는 쪽은 받은 바이트, TCP 정보가 없으면 소켓에 쓴·읽은 바이트), 실질 = 받는 쪽이 반영한 파일 바이트.
 - 설정의 자동 조정 영역: 기기마다 측정 결과와 **측정** 버튼(`src/gui/measure.rs`, 전송 중에는 꺼짐).

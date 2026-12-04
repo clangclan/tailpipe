@@ -1,5 +1,7 @@
 //! Installing, updating and removing Tailpipe (spec §11). The GUI writes a [`Plan`] and runs
-//! `tailpipe.exe admin install --plan <file>` elevated; [`admin_main`] carries it out.
+//! `tailpipe.exe admin install --plan <file>` elevated; [`admin_main`] carries it out. A
+//! one-click update runs `admin update` in the installed program, which verifies the release
+//! and runs the new program's `admin install-staged` from a protected stage.
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -14,7 +16,7 @@ use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
 use crate::acl::Secured;
 use crate::config::{self, Config, TransferConfig};
-use crate::service::{self, FIREWALL_RULE, LEGACY_RULE, LEGACY_SERVICE, SERVICE_NAME};
+use crate::service::{self, FIREWALL_RULE, IdleStop, LEGACY_RULE, LEGACY_SERVICE, SERVICE_NAME};
 use crate::{fsio, update};
 
 /// The GUI program; the service runs it as `tailpipe.exe service-run --config <file>`.
@@ -125,8 +127,12 @@ pub trait System {
     fn remove_service(&mut self, name: &str) -> Result<bool>;
     /// Ok when the service is not installed or already stopped.
     fn stop_service(&mut self, name: &str) -> Result<()>;
-    /// Atomically refuse the update if a remote transfer already owns a slot.
-    fn stop_service_for_update(&mut self, name: &str) -> Result<bool>;
+    /// Ask the service to stop only if no other PC uses it ([`service::request_stop_if_idle`]).
+    fn stop_if_idle(&mut self, name: &str) -> Result<IdleStop>;
+    /// Wait for a service that accepted a stop to be stopped.
+    fn wait_stopped(&mut self, name: &str) -> Result<()>;
+    /// ESTABLISHED TCP connections of the running service's process (0 = not running).
+    fn service_connections(&mut self, name: &str) -> Result<usize>;
     /// Create, or update an existing, Tailpipe service running `exe` with `config`.
     fn install_service(&mut self, exe: &Path, config: &Path) -> Result<()>;
     fn start_service(&mut self, name: &str) -> Result<()>;
@@ -171,8 +177,14 @@ pub struct Installed {
 pub struct WinSystem;
 
 impl System for WinSystem {
-    fn stop_service_for_update(&mut self, name: &str) -> Result<bool> {
-        service::stop_for_update(name, Duration::from_secs(20))
+    fn stop_if_idle(&mut self, name: &str) -> Result<IdleStop> {
+        service::request_stop_if_idle(name, Duration::from_secs(20))
+    }
+    fn wait_stopped(&mut self, name: &str) -> Result<()> {
+        service::wait_stopped(name, Duration::from_secs(20))
+    }
+    fn service_connections(&mut self, name: &str) -> Result<usize> {
+        service::service_connections(name)
     }
     fn remove_service(&mut self, name: &str) -> Result<bool> {
         service::remove_service(name)
@@ -307,18 +319,27 @@ fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// Every replacement is ready and flushed before the installed paths are touched.
-struct ProgramStage(PathBuf);
+/// The name of a [`ProgramStage`] in the program folder: this prefix and 32 lowercase hex digits.
+const STAGE_PREFIX: &str = ".tailpipe-update-";
+
+/// Every replacement is ready and flushed before the installed paths are touched. The folder
+/// is removed when this is dropped, unless it was only borrowed (`false`).
+struct ProgramStage(PathBuf, bool);
 
 impl ProgramStage {
     fn new(dir: &Path, private: bool) -> Result<Self> {
-        let path = dir.join(format!(".tailpipe-update-{}", update::stage_suffix()?));
+        let path = dir.join(format!("{STAGE_PREFIX}{}", update::stage_suffix()?));
         if private {
             crate::acl::create_update_dir(&path)?;
         } else {
             fs::create_dir(&path)?;
         }
-        Ok(Self(path))
+        Ok(Self(path, true))
+    }
+
+    /// A stage another process made and removes.
+    fn borrowed(path: &Path) -> Self {
+        Self(path.to_path_buf(), false)
     }
 
     fn copy(&self, source: &Path, name: &str, private: bool) -> Result<()> {
@@ -333,10 +354,17 @@ impl ProgramStage {
 
 impl Drop for ProgramStage {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        if self.1 {
+            let _ = fs::remove_dir_all(&self.0);
+        }
     }
 }
 
+/// The lock file of an installer in `dir`. Uninstall removes one left behind.
+const INSTALL_LOCK: &str = ".tailpipe-install.lock";
+
+/// Hold [`INSTALL_LOCK`] in `dir` while installing. The exclusive share mode is the lock, not
+/// the file's existence: a file left by a power loss is opened again, and deleted on close.
 fn install_lock(dir: &Path) -> Result<File> {
     use windows_sys::Win32::Foundation::GENERIC_WRITE;
     use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_OPEN_REPARSE_POINT};
@@ -344,9 +372,9 @@ fn install_lock(dir: &Path) -> Result<File> {
         .write(true)
         .access_mode(GENERIC_WRITE | DELETE)
         .share_mode(0)
-        .create_new(true)
+        .create(true)
         .custom_flags(FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(dir.join(".tailpipe-install.lock"))
+        .open(dir.join(INSTALL_LOCK))
         .with_context(|| format!("lock {} for installation", dir.display()))
 }
 
@@ -382,23 +410,52 @@ fn publish_program(from: &Path, to: &Path) -> std::io::Result<()> {
     fsio::retry_replace(to, || fsio::publish_new_file(from, to))
 }
 
-/// Save both originals before publishing the replacements. Restore the originals on failure.
+/// A program that [`replace_programs`] put in place.
+#[derive(Debug)]
+struct Replaced {
+    path: PathBuf,
+    staged: PathBuf,
+    backup: PathBuf,
+    /// An original was saved at `backup`.
+    moved: bool,
+    published: bool,
+}
+
+impl Replaced {
+    /// Put the replacement back in the stage and the original back in place.
+    fn restore(&self) -> std::io::Result<()> {
+        if self.published {
+            publish_program(&self.path, &self.staged)?;
+        }
+        if self.moved {
+            publish_program(&self.backup, &self.path)?;
+        }
+        Ok(())
+    }
+}
+
+/// Undo [`replace_programs`], last first. `Err` names the files that could not be restored.
+fn restore_programs(programs: &[Replaced]) -> std::result::Result<(), String> {
+    let failed: Vec<String> = programs
+        .iter()
+        .rev()
+        .filter_map(|p| p.restore().err().map(|e| format!("{}: {e}", p.backup.display())))
+        .collect();
+    if failed.is_empty() { Ok(()) } else { Err(failed.join(", ")) }
+}
+
+/// Save both originals (as `<name>.old`) before publishing the replacements. Restore the
+/// originals on failure. On success the replaced programs are returned, to undo a later
+/// failure with [`restore_programs`].
 fn replace_programs(
     stage: &ProgramStage,
     program_dir: &Path,
     names: &[&str],
     publish: impl Fn(&Path, &Path) -> std::io::Result<()>,
-) -> Result<()> {
-    struct Program {
-        path: PathBuf,
-        staged: PathBuf,
-        backup: PathBuf,
-        moved: bool,
-        published: bool,
-    }
+) -> Result<Vec<Replaced>> {
     let mut programs: Vec<_> = names
         .iter()
-        .map(|name| Program {
+        .map(|name| Replaced {
             path: program_dir.join(name),
             staged: stage.0.join(name),
             backup: program_dir.join(format!("{name}.old")),
@@ -429,28 +486,13 @@ fn replace_programs(
         }
         Ok(())
     })();
-    if let Err(error) = result {
-        let mut recovery = Vec::new();
-        for p in programs.iter().rev() {
-            let restore = (|| -> std::io::Result<()> {
-                if p.published {
-                    publish_program(&p.path, &p.staged)?;
-                }
-                if p.moved {
-                    publish_program(&p.backup, &p.path)?;
-                }
-                Ok(())
-            })();
-            if let Err(e) = restore {
-                recovery.push(format!("{}: {e}", p.backup.display()));
-            }
-        }
-        if !recovery.is_empty() {
-            return Err(error).context(format!("rollback failed; check {}", recovery.join(", ")));
-        }
-        return Err(error);
+    match result {
+        Ok(()) => Ok(programs),
+        Err(error) => match restore_programs(&programs) {
+            Ok(()) => Err(error),
+            Err(failed) => Err(error).context(format!("rollback failed; check {failed}")),
+        },
     }
-    Ok(())
 }
 
 fn remove_if_present(path: &Path) -> Result<()> {
@@ -507,6 +549,22 @@ fn run_install_from_source(plan: &Plan, layout: &Layout, sys: &mut dyn System, p
     install_prepared(plan, layout, sys, &stage, &names, env!("CARGO_PKG_VERSION"))
 }
 
+/// What [`install_steps`] changed so far, for [`install_prepared`] to undo on failure.
+#[derive(Default)]
+struct Undo {
+    /// The sharing service was running and a stop was sent: start it again.
+    restart: bool,
+    /// The programs an update replaced: put the old ones back.
+    replaced: Vec<Replaced>,
+}
+
+/// Install the staged `names` with `plan`. An update that fails after it stopped the sharing
+/// service leaves the PC as it was: the old programs in place (if they were replaced) and the
+/// old service started again, so the same update can be tried again.
+///
+/// The old service is started with the registration the failed attempt left; that is the same
+/// command line in every release so far. A release that changes the service's registration must
+/// restore the old one here.
 fn install_prepared(
     plan: &Plan,
     layout: &Layout,
@@ -514,6 +572,57 @@ fn install_prepared(
     stage: &ProgramStage,
     names: &[&str],
     version: &str,
+) -> Result<Report> {
+    let mut undo = Undo::default();
+    let error = match install_steps(plan, layout, sys, stage, names, version, &mut undo) {
+        Ok(report) => return Ok(report),
+        Err(error) => error,
+    };
+    let mut failed = Vec::new();
+    if let Err(e) = restore_programs(&undo.replaced) {
+        failed.push(format!("could not put the previous programs back; check {e}"));
+    }
+    if undo.restart
+        && let Err(e) = sys.start_service(SERVICE_NAME)
+    {
+        failed.push(format!("failed to restart the previous service: {e:#}"));
+    }
+    if failed.is_empty() { Err(error) } else { Err(error).context(failed.join("; ")) }
+}
+
+/// Stop the sharing service for an update unless another PC uses it. A 0.4.0-or-older service
+/// does not know the idle stop: it is stopped only if its process has no TCP connection.
+/// `undo.restart` is set as soon as a stop was sent, even if waiting for it then fails.
+fn stop_for_update(sys: &mut dyn System, undo: &mut Undo) -> Result<()> {
+    match sys.stop_if_idle(SERVICE_NAME)? {
+        IdleStop::NotRunning => Ok(()),
+        IdleStop::Busy => bail!(service::BUSY_FOR_UPDATE),
+        IdleStop::Accepted => {
+            undo.restart = true;
+            sys.wait_stopped(SERVICE_NAME)
+        }
+        IdleStop::Unsupported => {
+            let connections = sys
+                .service_connections(SERVICE_NAME)
+                .context("공유 서비스가 사용 중인지 확인하지 못해 업데이트하지 않았습니다")?;
+            if connections > 0 {
+                log::info!("the old sharing service has {connections} connection(s): update refused");
+                bail!(service::BUSY_FOR_UPDATE);
+            }
+            undo.restart = true;
+            sys.stop_service(SERVICE_NAME)
+        }
+    }
+}
+
+fn install_steps(
+    plan: &Plan,
+    layout: &Layout,
+    sys: &mut dyn System,
+    stage: &ProgramStage,
+    names: &[&str],
+    version: &str,
+    undo: &mut Undo,
 ) -> Result<Report> {
     // An update keeps the service as the machine has it, whatever the window thought.
     let keep_service = plan.update && sys.service_installed(SERVICE_NAME)?;
@@ -523,39 +632,28 @@ fn install_prepared(
         Config::load(&config)?;
     }
     let mut report = Report::default();
-    let resume = if plan.update {
-        // Only the running service knows whether it has transfers in flight.
-        sys.stop_service_for_update(SERVICE_NAME)?
+    if plan.update {
+        stop_for_update(sys, undo)?;
     } else {
         retire_legacy_service(sys, &mut report)?;
         sys.stop_service(SERVICE_NAME)?;
-        false
-    };
-    let port = (|| {
-        // Finish the config preparation before committing either executable.
-        let keep = share_roots(&config, plan.share.as_ref().map(|s| s.root.as_str()));
-        let secured = sys.secure_dir(&layout.data_dir, &keep)?;
-        report.notes.extend(secured_notes(&layout.data_dir, &secured));
-        if !(plan.update && config.exists()) {
-            let base = Config::load(&config).unwrap_or_default();
-            sys.write_config(&config, render(&plan_config(plan, base))?.as_bytes())?;
-        }
-        let port = if serve { Some(Config::load(&config)?.port) } else { None };
-        if plan.update {
-            retire_legacy_service(sys, &mut report)?;
-        }
-        replace_programs(stage, &layout.program_dir, names, publish_program)?;
-        Ok(port)
-    })();
-    let port = match port {
-        Ok(port) => port,
-        Err(error) => {
-            if resume && let Err(e) = sys.start_service(SERVICE_NAME) {
-                return Err(error).context(format!("failed to restart the previous service: {e:#}"));
-            }
-            return Err(error);
-        }
-    };
+    }
+    // Finish the config preparation before committing either executable.
+    let keep = share_roots(&config, plan.share.as_ref().map(|s| s.root.as_str()));
+    let secured = sys.secure_dir(&layout.data_dir, &keep)?;
+    report.notes.extend(secured_notes(&layout.data_dir, &secured));
+    if !(plan.update && config.exists()) {
+        let base = Config::load(&config).unwrap_or_default();
+        sys.write_config(&config, render(&plan_config(plan, base))?.as_bytes())?;
+    }
+    let port = if serve { Some(Config::load(&config)?.port) } else { None };
+    if plan.update {
+        retire_legacy_service(sys, &mut report)?;
+    }
+    let replaced = replace_programs(stage, &layout.program_dir, names, publish_program)?;
+    if plan.update {
+        undo.replaced = replaced;
+    }
     // 5. Shortcuts: not worth failing the install over.
     let exe = layout.exe();
     if let Err(e) = write_shortcut(&layout.start_menu_lnk, &exe) {
@@ -571,12 +669,12 @@ fn install_prepared(
     if let Err(e) = desktop {
         report.notes.push(format!("바탕 화면 바로가기를 바꾸지 못했습니다: {e:#}"));
     }
-    // 6. Installed apps.
-    sys.register_uninstall(&UninstallInfo {
-        exe: exe.clone(),
-        version: version.into(),
-        size_kb: dir_size_kb(&layout.program_dir),
-    })?;
+    // 6. Installed apps. An update writes its version last, once the new service runs: an
+    //    update rolled back must still show the old version, or trying it again is refused.
+    let info = UninstallInfo { exe: exe.clone(), version: version.into(), size_kb: dir_size_kb(&layout.program_dir) };
+    if !plan.update {
+        sys.register_uninstall(&info)?;
+    }
     // 7. The service serves the shared folder. An update leaves it as it was: reinstalled and
     //    started if it exists, absent if it is absent.
     if let Some(port) = port {
@@ -588,6 +686,9 @@ fn install_prepared(
     } else if !plan.update {
         sys.remove_service(SERVICE_NAME)?;
         sys.firewall_delete(FIREWALL_RULE);
+    }
+    if plan.update {
+        sys.register_uninstall(&info)?;
     }
     Ok(report)
 }
@@ -634,7 +735,7 @@ pub fn prepare_cli_service(source_config: &Path) -> Result<(PathBuf, PathBuf, Co
 
 /// The files of the data folder that the installer and the service own.
 const DATA_FILES: [&str; 4] = [config::FILE_NAME, "tailpipe.toml.new", "tailpipe.log", "tailpipe.log.old"];
-const PROGRAM_FILES: [&str; 4] = [GUI_EXE, CLI_EXE, "tailpipe.exe.old", "tailpipe-cli.exe.old"];
+const PROGRAM_FILES: [&str; 5] = [GUI_EXE, CLI_EXE, "tailpipe.exe.old", "tailpipe-cli.exe.old", INSTALL_LOCK];
 
 #[derive(Debug, Default)]
 pub struct UninstallReport {
@@ -874,9 +975,87 @@ fn run_signed_update(source: &Path) -> Result<Report> {
         .map_or_else(|| build.into(), |i| i.version);
     let version = verify_staged_update(source, &stage, &update::RELEASE_KEY, &current, crate::acl::create_data_file)?;
     drop(source_dirs);
-    let plan = crate::gui::setup::update_plan(&layout.config(), &layout.desktop_lnk).map_err(|e| anyhow!(e))?;
     drop(installed_exe);
-    install_prepared(&plan, &layout, &mut WinSystem, &stage, &[CLI_EXE, GUI_EXE], &version)
+    // The new version knows its own install steps: run it from the protected stage. It works
+    // under this process's install lock and leaves the stage to this process to remove.
+    log::info!("installing the verified update {version} with its own installer");
+    relay_staged_install(&stage.0, |exe, args| {
+        std::process::Command::new(exe).args(args).status().map(|s| s.code().unwrap_or(-1))
+    })
+}
+
+/// Where `admin install-staged` leaves its [`AdminResult`] in the stage.
+fn staged_result(stage: &Path) -> PathBuf {
+    result_path(&stage.join("install"))
+}
+
+/// Run `admin install-staged --stage <stage>` with the staged, verified `tailpipe.exe` (`run`
+/// starts it and waits, returning its exit code) and relay what it reports.
+fn relay_staged_install(stage: &Path, run: impl FnOnce(&Path, &[OsString]) -> std::io::Result<i32>) -> Result<Report> {
+    let result = staged_result(stage);
+    config::remove_any(&result)?;
+    let exe = stage.join(GUI_EXE);
+    let args: Vec<OsString> = vec!["admin".into(), "install-staged".into(), "--stage".into(), stage.into()];
+    let code = run(&exe, &args).with_context(|| format!("run {}", exe.display()))?;
+    let text = match fs::read_to_string(&result) {
+        Ok(text) => text,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            bail!("새 버전의 설치 단계가 결과를 남기지 않고 끝났습니다 (종료 코드 {code}).")
+        }
+        Err(e) => return Err(e).with_context(|| format!("read {}", result.display())),
+    };
+    let r: AdminResult = serde_json::from_str(&text).context("read the new version's install result")?;
+    if r.ok {
+        Ok(Report { legacy_removed: false, notes: r.notes })
+    } else {
+        Err(anyhow!(r.error.unwrap_or_else(|| format!("the install failed (exit code {code})"))))
+    }
+}
+
+/// The stage `admin install-staged` was given must be one an installer made: a
+/// [`STAGE_PREFIX`] folder directly in `program_dir`, holding both programs, and `exe` (the
+/// running program) must be its `tailpipe.exe`.
+fn check_stage(stage: &Path, program_dir: &Path, exe: &Path) -> Result<()> {
+    let refused = || format!("{} is not an update stage of {}", stage.display(), program_dir.display());
+    let name = stage.file_name().and_then(|n| n.to_str()).with_context(refused)?;
+    let suffix = name.strip_prefix(STAGE_PREFIX).with_context(refused)?;
+    ensure!(
+        stage.is_absolute()
+            && suffix.len() == 32
+            && suffix.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            && stage.parent().is_some_and(|parent| same_file(parent, program_dir)),
+        refused()
+    );
+    let md = fs::symlink_metadata(stage).with_context(refused)?;
+    ensure!(md.is_dir() && md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0, refused());
+    ensure!(same_file(exe, &stage.join(GUI_EXE)), "install-staged must run from the stage's {GUI_EXE}");
+    for name in [GUI_EXE, CLI_EXE] {
+        let md = fs::symlink_metadata(stage.join(name)).with_context(|| format!("{name} is not staged"))?;
+        ensure!(md.is_file() && md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0, "{name} is not staged");
+    }
+    Ok(())
+}
+
+/// Install the verified pair in `stage` as an update ([`install_prepared`]). The stage stays:
+/// the installer that made it removes it.
+fn install_staged(plan: &Plan, layout: &Layout, sys: &mut dyn System, stage: &Path, version: &str) -> Result<Report> {
+    ensure!(plan.update, "install-staged only updates an installed copy");
+    install_prepared(plan, layout, sys, &ProgramStage::borrowed(stage), &[CLI_EXE, GUI_EXE], version)
+}
+
+/// `admin install-staged`, elevated, in the new program. `Err` = the stage was refused and no
+/// result is written; `Ok` carries the install's own outcome, for [`staged_result`].
+fn run_staged_install(stage: &Path) -> Result<Result<Report>> {
+    ensure!(crate::elevate::is_elevated(), "install-staged needs administrator rights");
+    let layout = Layout::for_update()?;
+    let _dirs = protected_program_dir(&layout.program_dir, false)?;
+    // Only administrators can change the stage, and it stays where it is while installing.
+    let _stage = crate::acl::hold_program_path(stage, true)?;
+    check_stage(stage, &layout.program_dir, &std::env::current_exe()?)?;
+    Ok((|| {
+        let plan = crate::gui::setup::update_plan(&layout.config(), &layout.desktop_lnk).map_err(|e| anyhow!(e))?;
+        install_staged(&plan, &layout, &mut WinSystem, stage, env!("CARGO_PKG_VERSION"))
+    })())
 }
 
 /// `<input>.result.json`: where `admin` commands leave their [`AdminResult`].
@@ -1015,6 +1194,12 @@ fn take_input(path: &Path) -> Result<String> {
 
 /// `tailpipe.exe admin ...`: the elevated half of the installer and the settings screen.
 /// - `install --plan <json>`: [`run_install`]
+/// - `update --staging <dir>`: in the installed program; verifies the signed release in `dir`,
+///   copies it into a stage only administrators can change and runs `install-staged` from there
+/// - `install-staged --stage <dir>`: in the staged new program; installs it as an update
+///   ([`install_staged`]) and leaves an [`AdminResult`] at [`staged_result`]. Older installed
+///   programs run this on the new one, so every later release must keep accepting it, with
+///   these arguments and this result file.
 /// - `uninstall`: elevates itself if needed, asks whether to delete the settings, [`run_uninstall`]
 /// - `apply-config --file <toml> --share <0|1>`: [`apply_config`]
 ///
@@ -1033,6 +1218,16 @@ pub fn admin_main(args: &[String]) -> i32 {
                 Err(e) => {
                     show_message("Tailpipe 업데이트", &format!("업데이트하지 못했습니다.\n\n{e:#}"));
                     1
+                }
+            }
+        }
+        Some("install-staged") => {
+            let Some(stage) = flag(args, "--stage").map(PathBuf::from) else { return 2 };
+            match run_staged_install(&stage) {
+                Ok(res) => write_result(&stage.join("install"), res.map(|r| r.notes)),
+                Err(e) => {
+                    log::error!("install-staged refused {}: {e:#}", stage.display());
+                    4
                 }
             }
         }
@@ -1107,12 +1302,40 @@ mod tests {
         secured: Option<Secured>,
         /// The `keep` paths of the last `secure_dir`.
         keep: Vec<PathBuf>,
+        /// What `stop_if_idle` answers (`None` = `Accepted` with a service, else `NotRunning`).
+        idle_stop: Option<IdleStop>,
+        /// What `service_connections` answers.
+        connections: usize,
+        /// Calls (as recorded in `calls`) that fail once.
+        fail_once: Vec<String>,
+    }
+
+    impl FakeSystem {
+        /// Record `call`; an error if it is in `fail_once` (taken out: the next one works).
+        fn call(&mut self, call: String) -> Result<()> {
+            self.calls.push(call.clone());
+            match self.fail_once.iter().position(|c| *c == call) {
+                Some(i) => {
+                    self.fail_once.remove(i);
+                    bail!("{call} failed")
+                }
+                None => Ok(()),
+            }
+        }
     }
 
     impl System for FakeSystem {
-        fn stop_service_for_update(&mut self, name: &str) -> Result<bool> {
-            self.calls.push(format!("stop_service_for_update({name})"));
-            Ok(self.service.is_some())
+        fn stop_if_idle(&mut self, name: &str) -> Result<IdleStop> {
+            self.call(format!("stop_if_idle({name})"))?;
+            let running = if self.service.is_some() { IdleStop::Accepted } else { IdleStop::NotRunning };
+            Ok(self.idle_stop.unwrap_or(running))
+        }
+        fn wait_stopped(&mut self, name: &str) -> Result<()> {
+            self.call(format!("wait_stopped({name})"))
+        }
+        fn service_connections(&mut self, name: &str) -> Result<usize> {
+            self.call(format!("service_connections({name})"))?;
+            Ok(self.connections)
         }
         fn secure_dir(&mut self, dir: &Path, keep: &[PathBuf]) -> Result<Secured> {
             let had_config = dir.join(config::FILE_NAME).exists();
@@ -1130,17 +1353,15 @@ mod tests {
             Ok(name == crate::service::LEGACY_SERVICE)
         }
         fn stop_service(&mut self, name: &str) -> Result<()> {
-            self.calls.push(format!("stop_service({name})"));
-            Ok(())
+            self.call(format!("stop_service({name})"))
         }
         fn install_service(&mut self, exe: &Path, config: &Path) -> Result<()> {
-            self.calls.push("install_service".into());
+            self.call("install_service".into())?;
             self.service = Some((exe.into(), config.into()));
             Ok(())
         }
         fn start_service(&mut self, name: &str) -> Result<()> {
-            self.calls.push(format!("start_service({name})"));
-            Ok(())
+            self.call(format!("start_service({name})"))
         }
         fn firewall_add(&mut self, _exe: &Path, port: u16) -> Result<()> {
             self.calls.push(format!("firewall_add({port})"));
@@ -1153,7 +1374,7 @@ mod tests {
             self.calls.push(format!("firewall_delete({rule})"));
         }
         fn register_uninstall(&mut self, info: &UninstallInfo) -> Result<()> {
-            self.calls.push("register_uninstall".into());
+            self.call("register_uninstall".into())?;
             self.uninstall = Some(info.clone());
             Ok(())
         }
@@ -1247,6 +1468,26 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    /// A lock file left by a power loss does not block later installs, and uninstall removes it.
+    #[test]
+    fn a_stale_install_lock_is_reused_and_removed_by_uninstall() {
+        let (root, layout) = setup("stale-lock");
+        let mut sys = FakeSystem::default();
+        run_install(&plan(&generate_psk(), None, false, false), &layout, &mut sys).unwrap();
+        let lock = layout.program_dir.join(".tailpipe-install.lock");
+        fs::write(&lock, b"").unwrap();
+        let held = install_lock(&layout.program_dir).expect("a stale lock file is opened");
+        assert!(install_lock(&layout.program_dir).is_err(), "a held lock still excludes a second installer");
+        drop(held);
+        assert!(!lock.exists(), "the lock goes when it is released");
+        run_install(&plan(&generate_psk(), None, false, true), &layout, &mut sys).unwrap();
+        fs::write(&lock, b"").unwrap();
+        let report = run_uninstall(&layout, &mut sys, false).unwrap();
+        assert!(!report.program.kept, "{report:?}");
+        assert!(!layout.program_dir.exists(), "a stale lock does not keep the program folder");
+        let _ = fs::remove_dir_all(root);
+    }
+
     #[test]
     fn update_source_reader_pins_the_directory_name() {
         let (root, layout) = setup("pin-source");
@@ -1274,15 +1515,218 @@ mod tests {
         assert!(run_install(&p, &layout, &mut sys).is_err());
         assert_eq!(
             sys.calls,
-            ["stop_service_for_update(tailpipe)", "secure_dir(config=true)", "start_service(tailpipe)"]
+            ["stop_if_idle(tailpipe)", "wait_stopped(tailpipe)", "secure_dir(config=true)", "start_service(tailpipe)"]
         );
         sys.calls.clear();
         sys.service = None;
         assert!(run_install(&p, &layout, &mut sys).is_err());
-        assert_eq!(sys.calls, ["stop_service_for_update(tailpipe)", "secure_dir(config=true)"]);
+        assert_eq!(sys.calls, ["stop_if_idle(tailpipe)", "secure_dir(config=true)"]);
         assert_eq!(fs::read(layout.exe()).unwrap(), b"MZ gui");
         assert_eq!(fs::read(layout.program_dir.join(CLI_EXE)).unwrap(), b"MZ cli");
         fs::remove_dir_all(root).unwrap();
+    }
+
+    /// An installed copy ("MZ gui"/"MZ cli") with a running service, and a new pair to update to.
+    fn installed_with_service(name: &str) -> (PathBuf, Layout, FakeSystem, Plan) {
+        let (root, layout) = setup(name);
+        let p = plan(&generate_psk(), share(), false, false);
+        let mut sys = FakeSystem::default();
+        run_install(&p, &layout, &mut sys).unwrap();
+        fs::write(layout.source_dir.join(GUI_EXE), b"new gui").unwrap();
+        fs::write(layout.source_dir.join(CLI_EXE), b"new cli").unwrap();
+        sys.service_exists = true;
+        sys.calls.clear();
+        (root, layout, sys, Plan { update: true, ..p })
+    }
+
+    fn programs(layout: &Layout) -> (Vec<u8>, Vec<u8>) {
+        (fs::read(layout.exe()).unwrap(), fs::read(layout.program_dir.join(CLI_EXE)).unwrap())
+    }
+
+    fn old_pair() -> (Vec<u8>, Vec<u8>) {
+        (b"MZ gui".to_vec(), b"MZ cli".to_vec())
+    }
+
+    /// A 0.4.0-or-older service does not know the idle stop: with no connection it gets a
+    /// plain stop and the update goes on.
+    #[test]
+    fn an_idle_old_service_gets_a_plain_stop() {
+        let (root, layout, mut sys, p) = installed_with_service("old-idle");
+        sys.idle_stop = Some(IdleStop::Unsupported);
+        run_install(&p, &layout, &mut sys).unwrap();
+        assert_eq!(
+            sys.calls[..4],
+            [
+                "stop_if_idle(tailpipe)",
+                "service_connections(tailpipe)",
+                "stop_service(tailpipe)",
+                "secure_dir(config=true)"
+            ]
+        );
+        assert_eq!(sys.calls.last().unwrap(), "register_uninstall");
+        assert!(sys.calls.iter().any(|c| c == "start_service(tailpipe)"));
+        assert_eq!(programs(&layout), (b"new gui".to_vec(), b"new cli".to_vec()));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// An old service with a connection, or a new one that says it is busy, refuses the update
+    /// before anything is stopped or replaced.
+    #[test]
+    fn a_service_in_use_refuses_the_update() {
+        for (answer, connections, calls) in [
+            (IdleStop::Unsupported, 2, &["stop_if_idle(tailpipe)", "service_connections(tailpipe)"][..]),
+            (IdleStop::Busy, 0, &["stop_if_idle(tailpipe)"][..]),
+        ] {
+            let (root, layout, mut sys, p) = installed_with_service("in-use");
+            sys.idle_stop = Some(answer);
+            sys.connections = connections;
+            let err = format!("{:#}", run_install(&p, &layout, &mut sys).unwrap_err());
+            assert!(err.contains("다른 PC가 공유 서비스를 사용 중입니다"), "{err}");
+            assert_eq!(sys.calls, calls, "{answer:?}");
+            assert_eq!(programs(&layout), old_pair());
+            let _ = fs::remove_dir_all(root);
+        }
+        // Connections that cannot be counted: refused too, nothing stopped.
+        let (root, layout, mut sys, p) = installed_with_service("in-use-unknown");
+        sys.idle_stop = Some(IdleStop::Unsupported);
+        sys.fail_once.push("service_connections(tailpipe)".into());
+        assert!(run_install(&p, &layout, &mut sys).is_err());
+        assert_eq!(sys.calls, ["stop_if_idle(tailpipe)", "service_connections(tailpipe)"]);
+        assert_eq!(programs(&layout), old_pair());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// A service that accepted the stop but did not stop in time is started again.
+    #[test]
+    fn a_stop_that_fails_after_it_was_accepted_restarts_the_service() {
+        for (answer, failing) in
+            [(IdleStop::Accepted, "wait_stopped(tailpipe)"), (IdleStop::Unsupported, "stop_service(tailpipe)")]
+        {
+            let (root, layout, mut sys, p) = installed_with_service("stop-timeout");
+            sys.idle_stop = Some(answer);
+            sys.fail_once.push(failing.into());
+            assert!(run_install(&p, &layout, &mut sys).is_err());
+            assert_eq!(sys.calls.last().unwrap(), "start_service(tailpipe)", "{:?}", sys.calls);
+            assert!(sys.calls.contains(&failing.to_string()));
+            assert!(!sys.calls.iter().any(|c| c.starts_with("secure_dir")), "{:?}", sys.calls);
+            assert_eq!(programs(&layout), old_pair());
+            let _ = fs::remove_dir_all(root);
+        }
+    }
+
+    /// Once the programs are replaced, a later failure (the service cannot be registered, the
+    /// new service will not start, Installed apps cannot be written) puts the old pair back and
+    /// starts the old service; the same update can then be tried again.
+    #[test]
+    fn a_failure_after_replacing_restores_the_old_pair_and_service() {
+        for failing in ["install_service", "start_service(tailpipe)", "register_uninstall"] {
+            let (root, layout, mut sys, p) = installed_with_service("late-failure");
+            let registered = sys.uninstall.clone();
+            sys.fail_once.push(failing.into());
+            let err = format!("{:#}", run_install(&p, &layout, &mut sys).unwrap_err());
+            assert!(err.contains(failing), "{failing}: {err}");
+            assert_eq!(programs(&layout), old_pair(), "{failing}");
+            assert_eq!(sys.calls.last().unwrap(), "start_service(tailpipe)", "{failing}: {:?}", sys.calls);
+            assert_eq!(sys.uninstall, registered, "{failing}: Installed apps still shows the old version");
+            sys.calls.clear();
+            run_install(&p, &layout, &mut sys).unwrap();
+            assert_eq!(programs(&layout), (b"new gui".to_vec(), b"new cli".to_vec()), "{failing}: retried");
+            let _ = fs::remove_dir_all(root);
+        }
+    }
+
+    /// A stage as `admin update` leaves it: the new pair in a fresh stage of the program folder.
+    fn staged_pair(layout: &Layout) -> ProgramStage {
+        let stage = ProgramStage::new(&layout.program_dir, false).unwrap();
+        fs::write(stage.0.join(GUI_EXE), b"new gui").unwrap();
+        fs::write(stage.0.join(CLI_EXE), b"new cli").unwrap();
+        stage
+    }
+
+    /// The new exe installs from the stage the old one verified, with the update steps
+    /// (idle stop, replace, service, Installed apps last), and leaves the stage to its maker.
+    #[test]
+    fn the_staged_new_program_installs_the_update() {
+        let (root, layout, mut sys, p) = installed_with_service("install-staged");
+        let stage = staged_pair(&layout);
+        let report = install_staged(&p, &layout, &mut sys, &stage.0, "99.0.0").unwrap();
+        assert!(report.legacy_removed, "the fake machine has an old tsft service");
+        assert_eq!(programs(&layout), (b"new gui".to_vec(), b"new cli".to_vec()));
+        assert_eq!(sys.calls[..3], ["stop_if_idle(tailpipe)", "wait_stopped(tailpipe)", "secure_dir(config=true)"]);
+        assert_eq!(sys.calls.last().unwrap(), "register_uninstall");
+        assert_eq!(sys.uninstall.as_ref().unwrap().version, "99.0.0");
+        assert!(stage.0.is_dir(), "the stage belongs to the installer that made it");
+        // A failure puts the old pair back and the new one into the stage again.
+        let stage = staged_pair(&layout);
+        fs::write(layout.exe(), b"MZ gui").unwrap();
+        fs::write(layout.program_dir.join(CLI_EXE), b"MZ cli").unwrap();
+        sys.fail_once.push("start_service(tailpipe)".into());
+        assert!(install_staged(&p, &layout, &mut sys, &stage.0, "99.0.1").is_err());
+        assert_eq!(programs(&layout), old_pair());
+        assert_eq!(fs::read(stage.0.join(GUI_EXE)).unwrap(), b"new gui");
+        drop(stage);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// `admin install-staged` only takes a stage an installer made in the program folder, and
+    /// only from the program in it.
+    #[test]
+    fn install_staged_refuses_other_folders() {
+        let (root, layout) = setup("stage-check");
+        fs::create_dir_all(&layout.program_dir).unwrap();
+        let stage = staged_pair(&layout);
+        let exe = stage.0.join(GUI_EXE);
+        check_stage(&stage.0, &layout.program_dir, &exe).unwrap();
+        // The program must be the stage's own.
+        assert!(check_stage(&stage.0, &layout.program_dir, &layout.source_dir.join(GUI_EXE)).is_err());
+        // A folder with another name, or elsewhere.
+        let named = layout.program_dir.join(".tailpipe-update-x");
+        fs::create_dir(&named).unwrap();
+        fs::copy(&exe, named.join(GUI_EXE)).unwrap();
+        fs::copy(stage.0.join(CLI_EXE), named.join(CLI_EXE)).unwrap();
+        assert!(check_stage(&named, &layout.program_dir, &named.join(GUI_EXE)).is_err());
+        let elsewhere = layout.source_dir.join(stage.0.file_name().unwrap());
+        fs::create_dir(&elsewhere).unwrap();
+        fs::copy(&exe, elsewhere.join(GUI_EXE)).unwrap();
+        fs::copy(stage.0.join(CLI_EXE), elsewhere.join(CLI_EXE)).unwrap();
+        assert!(check_stage(&elsewhere, &layout.program_dir, &elsewhere.join(GUI_EXE)).is_err());
+        // Both programs must be there.
+        fs::remove_file(stage.0.join(CLI_EXE)).unwrap();
+        assert!(check_stage(&stage.0, &layout.program_dir, &exe).is_err());
+        // Relative and parent paths are refused.
+        assert!(check_stage(Path::new(r"..\x"), &layout.program_dir, &exe).is_err());
+        drop(stage);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// The old program runs the new one from the stage and passes on what it reports.
+    #[test]
+    fn admin_update_relays_the_staged_install() {
+        let (root, layout) = setup("relay");
+        fs::create_dir_all(&layout.program_dir).unwrap();
+        let stage = staged_pair(&layout);
+        let answer = |r: AdminResult, code: i32| {
+            let stage = stage.0.clone();
+            move |exe: &Path, args: &[OsString]| {
+                assert_eq!(exe, stage.join(GUI_EXE));
+                let want: Vec<OsString> =
+                    vec!["admin".into(), "install-staged".into(), "--stage".into(), stage.clone().into()];
+                assert_eq!(args, want);
+                fs::write(staged_result(&stage), serde_json::to_string(&r).unwrap()).unwrap();
+                Ok(code)
+            }
+        };
+        let ok = AdminResult { ok: true, error: None, notes: vec!["방화벽".into()] };
+        assert_eq!(relay_staged_install(&stage.0, answer(ok, 0)).unwrap().notes, ["방화벽"]);
+        let failed = AdminResult { ok: false, error: Some("start the service failed".into()), notes: vec![] };
+        let err = relay_staged_install(&stage.0, answer(failed, 1)).unwrap_err();
+        assert_eq!(format!("{err:#}"), "start the service failed");
+        // No result (a crash): the exit code is reported, and an old result is not reused.
+        let err = relay_staged_install(&stage.0, |_, _| Ok(101)).unwrap_err();
+        assert!(format!("{err:#}").contains("101"), "{err:#}");
+        assert!(relay_staged_install(&stage.0, |_, _| Err(std::io::Error::other("no exe"))).is_err());
+        drop(stage);
+        let _ = fs::remove_dir_all(root);
     }
 
     fn plan(psk: &str, share: Option<Share>, desktop: bool, update: bool) -> Plan {
@@ -1372,7 +1816,7 @@ mod tests {
         sys.service_exists = true;
         run_install(&plan(&generate_psk(), None, false, true), &l, &mut sys).unwrap();
         let tail = &sys.calls[sys.calls.len() - 4..];
-        assert_eq!(tail, ["register_uninstall", "install_service", "firewall_add(47811)", "start_service(tailpipe)"]);
+        assert_eq!(tail, ["install_service", "firewall_add(47811)", "start_service(tailpipe)", "register_uninstall"]);
         assert!(!sys.calls.iter().any(|c| c == "remove_service(tailpipe)" || c == "firewall_delete(Tailpipe)"));
 
         sys.calls.clear();

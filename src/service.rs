@@ -16,6 +16,8 @@ use windows_service::service_control_handler::{self, ServiceControlHandlerResult
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 use windows_service::{define_windows_service, service_dispatcher};
 
+use windows_sys::Win32::NetworkManagement::IpHelper::MIB_TCP_STATE_ESTAB;
+
 use crate::config::{self, Config};
 use crate::telemetry::Ui;
 
@@ -31,6 +33,8 @@ const ERROR_SERVICE_ALREADY_RUNNING: i32 = 1056;
 const ERROR_SERVICE_DOES_NOT_EXIST: i32 = 1060;
 const ERROR_SERVICE_NOT_ACTIVE: i32 = 1062;
 const ERROR_SERVICE_MARKED_FOR_DELETE: i32 = 1072;
+const ERROR_INVALID_SERVICE_CONTROL: i32 = 1052;
+const ERROR_CALL_NOT_IMPLEMENTED: i32 = 120;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const NEED_ADMIN: &str = "open the service manager (this needs administrator rights)";
 const STOP_IF_IDLE: u32 = 128;
@@ -217,15 +221,38 @@ pub fn query(name: &str) -> Option<ServiceState> {
     svc.query_status().ok().map(|s| s.current_state)
 }
 
-/// Start the service `name`; a running service is left alone.
+/// Start the service `name`; a running service is left alone. A stop still under way is
+/// waited for first, and a service that stops again while starting is an error.
 pub fn start_service(name: &str) -> Result<()> {
-    let Some(svc) = open_existing(name, ServiceAccess::START)? else {
+    let Some(svc) = open_existing(name, ServiceAccess::START | ServiceAccess::QUERY_STATUS)? else {
         bail!("the service `{name}` is not installed");
     };
+    let settle = Duration::from_secs(30);
+    settled(&svc, ServiceState::StopPending, settle)?;
     match svc.start::<&OsStr>(&[]) {
-        Ok(()) => Ok(()),
-        Err(e) if os_code(&e) == Some(ERROR_SERVICE_ALREADY_RUNNING) => Ok(()),
-        Err(e) => Err(e).with_context(|| format!("start the service `{name}`")),
+        Ok(()) => {}
+        Err(e) if os_code(&e) == Some(ERROR_SERVICE_ALREADY_RUNNING) => return Ok(()),
+        Err(e) => return Err(e).with_context(|| format!("start the service `{name}`")),
+    }
+    let status = settled(&svc, ServiceState::StartPending, settle)?;
+    if status.current_state == ServiceState::Stopped {
+        bail!("the service `{name}` stopped while starting ({:?})", status.exit_code);
+    }
+    Ok(())
+}
+
+/// The status of `svc` once it has left `pending`, waiting up to `wait`.
+fn settled(svc: &Service, pending: ServiceState, wait: Duration) -> Result<ServiceStatus> {
+    let deadline = Instant::now() + wait;
+    loop {
+        let status = svc.query_status().context("query the service")?;
+        if status.current_state != pending {
+            return Ok(status);
+        }
+        if Instant::now() >= deadline {
+            bail!("the service is still {pending:?} after {} s", wait.as_secs());
+        }
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
 
@@ -237,40 +264,157 @@ pub fn stop_service(name: &str, wait: Duration) -> Result<()> {
     }
 }
 
-/// The service itself closes admission only if there are no active PUSH, PULL or BENCH
-/// sessions. An ordinary STOP here would cancel transfers initiated on another PC.
-pub fn stop_for_update(name: &str, wait: Duration) -> Result<bool> {
+/// Why an update did not stop the sharing service: another PC is using it.
+pub const BUSY_FOR_UPDATE: &str = "다른 PC가 공유 서비스를 사용 중입니다. 전송이 끝난 뒤 업데이트를 다시 시도하세요.";
+
+/// What the service said to [`request_stop_if_idle`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdleStop {
+    /// Not installed, or not running.
+    NotRunning,
+    /// It had no session and is stopping now.
+    Accepted,
+    /// It has a session (another PC is using it) and keeps running.
+    Busy,
+    /// It does not know the control: a service from 0.4.0 or older.
+    Unsupported,
+}
+
+/// Ask the service `name` to stop only if no PUSH, PULL or BENCH session is active. Only the
+/// service knows; an ordinary STOP would cut off transfers started on another PC. Waits up to
+/// `wait` for a starting or stopping service to settle first.
+pub fn request_stop_if_idle(name: &str, wait: Duration) -> Result<IdleStop> {
     let Some(svc) = open_existing(name, ServiceAccess::USER_DEFINED_CONTROL | ServiceAccess::QUERY_STATUS)? else {
-        return Ok(false);
+        return Ok(IdleStop::NotRunning);
     };
     let deadline = Instant::now() + wait;
-    let mut requested = false;
     loop {
         match svc.query_status()?.current_state {
-            ServiceState::Stopped => return Ok(requested),
-            ServiceState::Running if !requested => {
-                let code = UserEventCode::from_raw(STOP_IF_IDLE)?;
-                match svc.notify(code) {
-                    Ok(_) => requested = true,
-                    Err(e) if os_code(&e) == Some(ERROR_SERVICE_NOT_ACTIVE) => return Ok(false),
-                    Err(e) if os_code(&e) == Some(ERROR_BUSY as i32) => {
-                        bail!("다른 PC가 공유 서비스를 사용 중입니다. 전송이 끝난 뒤 업데이트를 다시 시도하세요.")
-                    }
-                    Err(e) => return Err(e).context("공유 서비스의 안전한 중지를 확인할 수 없습니다. 구버전 서비스라면 전송이 끝난 뒤 서비스를 중지하고 업데이트를 다시 시도하세요."),
-                }
-            }
-            ServiceState::Running if requested => {
-                bail!(
-                    "공유 서비스가 안전한 중지를 확인하지 않았습니다. 전송이 끝난 뒤 서비스를 중지하고 다시 시도하세요."
-                )
+            ServiceState::Stopped => return Ok(IdleStop::NotRunning),
+            ServiceState::Running => {
+                return match svc.notify(UserEventCode::from_raw(STOP_IF_IDLE)?) {
+                    Ok(_) => Ok(IdleStop::Accepted),
+                    Err(e) => match os_code(&e) {
+                        Some(ERROR_SERVICE_NOT_ACTIVE) => Ok(IdleStop::NotRunning),
+                        Some(c) if c == ERROR_BUSY as i32 => Ok(IdleStop::Busy),
+                        // A handler that does not know a user control answers
+                        // ERROR_CALL_NOT_IMPLEMENTED; the service manager reports it to the
+                        // caller as ERROR_INVALID_SERVICE_CONTROL. Both mean "an older service".
+                        Some(ERROR_INVALID_SERVICE_CONTROL | ERROR_CALL_NOT_IMPLEMENTED) => Ok(IdleStop::Unsupported),
+                        _ => Err(e).context("ask the sharing service to stop when idle"),
+                    },
+                };
             }
             _ => {}
         }
         if Instant::now() >= deadline {
-            bail!("공유 서비스가 중지되지 않아 업데이트를 보류했습니다.");
+            bail!("공유 서비스가 {}초 안에 시작이나 중지를 끝내지 않아 업데이트하지 않았습니다.", wait.as_secs());
         }
         std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+/// Wait up to `wait` for the service `name` to be stopped (or gone).
+pub fn wait_stopped(name: &str, wait: Duration) -> Result<()> {
+    let Some(svc) = open_existing(name, ServiceAccess::QUERY_STATUS)? else { return Ok(()) };
+    let deadline = Instant::now() + wait;
+    loop {
+        if svc.query_status()?.current_state == ServiceState::Stopped {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            bail!("공유 서비스가 {}초 안에 멈추지 않았습니다.", wait.as_secs());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// How many ESTABLISHED TCP connections the process of the running service `name` owns;
+/// 0 when it is not installed or not running.
+pub fn service_connections(name: &str) -> Result<usize> {
+    let Some(svc) = open_existing(name, ServiceAccess::QUERY_STATUS)? else { return Ok(0) };
+    let status = svc.query_status().context("query the sharing service")?;
+    if status.current_state == ServiceState::Stopped {
+        return Ok(0);
+    }
+    let pid = status.process_id.filter(|&p| p != 0).context("find the sharing service's process")?;
+    established_connections_of(pid)
+}
+
+/// One TCP connection or listener of a process, from [`tcp_connections`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TcpEntry {
+    /// `MIB_TCP_STATE_*`.
+    pub state: u32,
+    pub local_port: u16,
+}
+
+/// The IPv4 and IPv6 TCP connections (not listeners) owned by process `pid`.
+pub(crate) fn tcp_connections(pid: u32) -> Result<Vec<TcpEntry>> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        MIB_TCP6ROW_OWNER_PID, MIB_TCPROW_OWNER_PID, TCP_TABLE_OWNER_PID_CONNECTIONS,
+    };
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+    let mut out = Vec::new();
+    let v4 = tcp_table(AF_INET as u32, TCP_TABLE_OWNER_PID_CONNECTIONS)?;
+    // SAFETY: the table holds `MIB_TCPROW_OWNER_PID` rows (AF_INET, an OWNER_PID class).
+    for row in unsafe { table_rows::<MIB_TCPROW_OWNER_PID>(&v4) } {
+        if row.dwOwningPid == pid {
+            out.push(TcpEntry { state: row.dwState, local_port: u16::from_be(row.dwLocalPort as u16) });
+        }
+    }
+    let v6 = tcp_table(AF_INET6 as u32, TCP_TABLE_OWNER_PID_CONNECTIONS)?;
+    // SAFETY: the table holds `MIB_TCP6ROW_OWNER_PID` rows (AF_INET6, an OWNER_PID class).
+    for row in unsafe { table_rows::<MIB_TCP6ROW_OWNER_PID>(&v6) } {
+        if row.dwOwningPid == pid {
+            out.push(TcpEntry { state: row.dwState, local_port: u16::from_be(row.dwLocalPort as u16) });
+        }
+    }
+    Ok(out)
+}
+
+/// `GetExtendedTcpTable(family, class)` as raw bytes (a `u32` count, then the rows), in a
+/// buffer aligned for the rows.
+fn tcp_table(family: u32, class: i32) -> Result<Vec<u64>> {
+    use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
+    use windows_sys::Win32::NetworkManagement::IpHelper::GetExtendedTcpTable;
+    let mut size = 0u32;
+    let mut buf: Vec<u64> = Vec::new();
+    // The table can grow between the size query and the read: ask again a few times.
+    for _ in 0..8 {
+        // SAFETY: `buf` has room for `size` bytes (or is empty with `size` 0, the size query).
+        let err = unsafe { GetExtendedTcpTable(buf.as_mut_ptr().cast(), &mut size, 0, family, class, 0) };
+        match err {
+            NO_ERROR => return Ok(buf),
+            ERROR_INSUFFICIENT_BUFFER => buf = vec![0u64; (size as usize).div_ceil(8) + 1],
+            e => bail!("list the TCP connections: {}", std::io::Error::from_raw_os_error(e as i32)),
+        }
+    }
+    bail!("list the TCP connections: the table kept growing")
+}
+
+/// The rows of a table from [`tcp_table`].
+///
+/// # Safety
+/// `buf` must hold a `MIB_TCP*TABLE_OWNER_PID` whose rows are `T`.
+unsafe fn table_rows<T: Copy>(buf: &[u64]) -> Vec<T> {
+    if buf.is_empty() {
+        return Vec::new();
+    }
+    let base = buf.as_ptr().cast::<u8>();
+    // SAFETY: the table starts with its row count; the rows follow at T's alignment (4), and
+    // Windows filled `count` of them into the buffer.
+    unsafe {
+        let count = base.cast::<u32>().read() as usize;
+        let rows = base.add(std::mem::align_of::<T>().max(4)).cast::<T>();
+        let room = (buf.len() * 8 - 4) / std::mem::size_of::<T>();
+        (0..count.min(room)).map(|i| rows.add(i).read_unaligned()).collect()
+    }
+}
+
+/// How many ESTABLISHED TCP connections process `pid` owns.
+pub fn established_connections_of(pid: u32) -> Result<usize> {
+    Ok(tcp_connections(pid)?.iter().filter(|c| c.state == MIB_TCP_STATE_ESTAB as u32).count())
 }
 
 fn stop_and_wait(svc: &Service, wait: Duration) -> Result<()> {
@@ -384,6 +528,7 @@ pub fn firewall_delete(rule: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows_sys::Win32::NetworkManagement::IpHelper::MIB_TCP_STATE_LISTEN;
 
     #[test]
     fn splits_a_service_command_line() {
@@ -393,6 +538,29 @@ mod tests {
         let args: Vec<OsString> = [r"C:\x y\", r#"say "hi""#, "", "plain"].map(OsString::from).into();
         let line = format!(r#""C:\p q\t.exe" {}"#, crate::elevate::quote_args(&args));
         assert_eq!(split_command_line(OsStr::new(&line))[1..], args[..]);
+    }
+
+    /// The counter sees this process's own sockets: a listener is not a connection, an
+    /// accepted loopback connection is (both of its ends belong to this process).
+    #[test]
+    fn established_connections_are_counted_for_a_process() {
+        use std::net::{TcpListener, TcpStream};
+        let pid = std::process::id();
+        for addr in ["127.0.0.1:0", "[::1]:0"] {
+            let Ok(listener) = TcpListener::bind(addr) else { continue }; // no IPv6 here
+            let port = listener.local_addr().unwrap().port();
+            let on_port = |state: u32| {
+                tcp_connections(pid).unwrap().iter().filter(|c| c.local_port == port && c.state == state).count()
+            };
+            assert_eq!(on_port(MIB_TCP_STATE_LISTEN as u32), 0, "{addr}: listeners are not listed");
+            assert_eq!(on_port(MIB_TCP_STATE_ESTAB as u32), 0, "{addr}: a listener alone is not a connection");
+            let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (server, _) = listener.accept().unwrap();
+            assert_eq!(on_port(MIB_TCP_STATE_ESTAB as u32), 1, "{addr}: the accepted end");
+            assert!(established_connections_of(pid).unwrap() >= 2, "{addr}: both ends are this process's");
+            drop((client, server));
+        }
+        assert_eq!(established_connections_of(0).unwrap(), 0, "pid 0 owns no connections");
     }
 
     #[test]
