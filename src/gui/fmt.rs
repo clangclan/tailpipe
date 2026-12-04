@@ -30,6 +30,24 @@ pub fn size(b: u64) -> String {
     }
 }
 
+/// `1,234,567` (thousands separated by commas).
+pub fn count(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// A folder's size: `3.1 MB` once walked, `3.1 MB…` while the walk goes on.
+pub fn dir_size(s: &crate::dirsize::DirSize) -> String {
+    if s.done { size(s.bytes) } else { format!("{}…", size(s.bytes)) }
+}
+
 /// `910 MB/s`
 pub fn speed(bytes_per_s: f64) -> String {
     let b = bytes_per_s.max(0.0);
@@ -145,6 +163,17 @@ mod tests {
         assert_eq!(eta(Duration::from_secs(7380)), "2시간 3분");
         assert_eq!(time(0), "");
         assert_eq!(time(1_000_000_000_000_000_000).len(), "2001-09-09 01:46".len());
+    }
+
+    #[test]
+    fn counts_and_folder_sizes() {
+        use crate::dirsize::DirSize;
+        assert_eq!(count(0), "0");
+        assert_eq!(count(999), "999");
+        assert_eq!(count(1_000), "1,000");
+        assert_eq!(count(1_234_567), "1,234,567");
+        assert_eq!(dir_size(&DirSize { bytes: 12_698, files: 3, done: true }), "12.4 KB");
+        assert_eq!(dir_size(&DirSize { bytes: 12_698, files: 3, done: false }), "12.4 KB…");
     }
 
     #[test]
