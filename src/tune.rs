@@ -183,7 +183,10 @@ impl Store {
             .open(&lock_path)
             .with_context(|| format!("open {}", lock_path.display()))?;
         lock.lock().with_context(|| format!("lock {}", lock_path.display()))?;
-        let mut file = self.read()?;
+        let mut file = match self.load()? {
+            Ok(file) => file,
+            Err(e) => self.set_aside(e)?,
+        };
         let host = host_key(host);
         if let Some(ip) = ip {
             let address = ip.to_string();
@@ -201,13 +204,36 @@ impl Store {
     }
 
     fn read(&self) -> Result<StoreFile> {
+        self.load()?.with_context(|| format!("read {}", self.path.display()))
+    }
+
+    /// A corrupt store would block every later measurement. Keep it as `tuning.json.bad`
+    /// (replacing an older one) for inspection and start an empty store.
+    fn set_aside(&self, e: serde_json::Error) -> Result<StoreFile> {
+        let mut name = self.path.as_os_str().to_os_string();
+        name.push(".bad");
+        let bad = PathBuf::from(name);
+        crate::fsio::replace_file(&self.path, &bad)
+            .with_context(|| format!("move {} to {}", self.path.display(), bad.display()))?;
+        log::warn!(
+            "{}: cannot parse ({e}); moved it to {} and started a new store",
+            self.path.display(),
+            bad.display()
+        );
+        Ok(StoreFile::default())
+    }
+
+    /// The outer error is an I/O failure, the inner one a file that does not parse.
+    fn load(&self) -> Result<std::result::Result<StoreFile, serde_json::Error>> {
         let bytes = match fs::read(&self.path) {
             Ok(bytes) => bytes,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(StoreFile::default()),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Ok(StoreFile::default())),
             Err(e) => return Err(e).with_context(|| format!("read {}", self.path.display())),
         };
-        let file: StoreFile =
-            serde_json::from_slice(&bytes).with_context(|| format!("read {}", self.path.display()))?;
+        let file: StoreFile = match serde_json::from_slice(&bytes) {
+            Ok(file) => file,
+            Err(e) => return Ok(Err(e)),
+        };
         let mut normalized = StoreFile::default();
         for (host, profile) in file.hosts {
             let key = host_key(&host);
@@ -220,7 +246,7 @@ impl Store {
                 normalized.hosts.insert(key, profile);
             }
         }
-        Ok(normalized)
+        Ok(Ok(normalized))
     }
 }
 
@@ -278,11 +304,30 @@ mod store_tests {
         assert_eq!(st.all().len(), 2);
         assert_eq!(p.cpu.speed(6), Some(300e6));
         assert_eq!(p.cpu.speed(0), None);
-        std::fs::write(st.path(), b"{not json").unwrap();
-        assert!(st.all().is_empty());
-        assert!(st.put("home-nas", &p).is_err());
-        assert_eq!(fs::read(st.path()).unwrap(), b"{not json");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_corrupt_store_is_set_aside_and_saved_fresh() {
+        let dir = std::env::temp_dir().join(format!("tailpipe-tune-{}", hex::encode(crate::auth::random_bytes::<8>())));
+        let st = Store::open(&dir.join("tuning.json"));
+        let bad = dir.join("tuning.json.bad");
+        let p = Profile { measured_at: 1, version: "0.4.0".into(), net: Default::default(), cpu: Default::default() };
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&bad, b"older bad").unwrap();
+        fs::write(st.path(), b"{not json").unwrap();
+        assert!(st.all().is_empty());
+        st.put("home-nas", &p).unwrap();
+        assert_eq!(st.get("home-nas"), Some(p.clone()));
+        assert_eq!(st.all().len(), 1);
+        assert_eq!(fs::read(&bad).unwrap(), b"{not json");
+        // A store that cannot be read at all is not replaced.
+        fs::remove_file(st.path()).unwrap();
+        fs::create_dir(st.path()).unwrap();
+        assert!(st.put("home-nas", &p).is_err());
+        assert!(st.path().is_dir());
+        assert_eq!(fs::read(&bad).unwrap(), b"{not json");
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
