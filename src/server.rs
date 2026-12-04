@@ -524,6 +524,10 @@ fn control_session(inner: &Inner, mut s: TcpStream, ip: IpAddr, pre: &mut PreAut
         slab: slab as usize,
         streams,
         zstd_level: level as i32,
+        // A pull whose client asks for adaptive zstd: start at the requested (clamped) level
+        // and adapt within this server's own cap.
+        adaptive_zstd: (!push && hello.client_flags & client_flag::ADAPTIVE_ZSTD != 0)
+            .then(|| inner.cfg.server.max_zstd_level.max(1)),
         t: inner.cfg.transfer.clone(),
         ui: inner.ui,
         label: label.clone(),

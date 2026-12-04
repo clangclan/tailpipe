@@ -1249,6 +1249,7 @@ mod tests {
             slab: 1 << 20,
             streams: 1,
             zstd_level: 3,
+            adaptive_zstd: None,
             t: crate::config::TransferConfig::default(),
             ui: crate::telemetry::Ui::Quiet,
             label: "test".into(),

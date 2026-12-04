@@ -183,7 +183,7 @@ impl Stats {
             tcp_out: out,
             tcp_in: inn,
             tcp_retrans: re,
-            rtt_us: if n > 0 { rtt / n } else { 0 },
+            rtt_us: rtt.checked_div(n).unwrap_or(0),
             streams: g(&self.streams),
             slab: g(&self.slab),
             zstd_level: g(&self.zstd_level),

@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::Write;
 use std::net::{Shutdown, TcpStream};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use xxhash_rust::xxh3::{Xxh3, xxh3_64};
@@ -36,6 +36,7 @@ use crate::proto::{
 use crate::records::{open_data, put_header, put_record};
 use crate::session::{Params, Summary, peer_failed, spawn_in};
 use crate::telemetry::{Printer, Stats};
+use crate::tune;
 
 /// Maximum sealed-but-unacknowledged blocks (spec §7.2 ring buffer).
 const WINDOW: usize = 256;
@@ -497,6 +498,12 @@ fn data_phase(ctrl: &Control, sh: &Shared, conns: &SendConns, units: Vec<Unit>) 
     let (win_tx, win_rx) = crossbeam_channel::bounded::<()>(WINDOW);
     let (comp_tx, comp_rx) = crossbeam_channel::bounded::<Block>(COMP_QUEUE);
     let (send_tx, send_rx) = crossbeam_channel::bounded::<Block>(SEND_QUEUE);
+    // The zstd level every compression worker uses, moved by the adaptive controller.
+    let level = AtomicU8::new(p.zstd_level.clamp(1, 22) as u8);
+    let compressed = AtomicU64::new(0);
+    let (level, compressed) = (&level, &compressed);
+    sh.stats.zstd_level.store(level.load(Ordering::Relaxed) as u64, Ordering::Relaxed);
+    let (adapt_stop, adapt_stop_rx) = crossbeam_channel::bounded::<()>(0);
 
     std::thread::scope(|s| -> Result<()> {
         for i in 0..readers {
@@ -519,15 +526,20 @@ fn data_phase(ctrl: &Control, sh: &Shared, conns: &SendConns, units: Vec<Unit>) 
         }
         for i in 0..p.t.zstd_workers {
             let (rx, tx) = (comp_rx.clone(), send_tx.clone());
-            spawn_in(s, ab, format!("zstd-{i}"), move || zstd_worker(sh, rx, tx));
+            spawn_in(s, ab, format!("zstd-{i}"), move || zstd_worker(sh, rx, tx, level, compressed));
+        }
+        if let Some(max) = p.adaptive_zstd {
+            let (cq, sq, stop) = (comp_rx.clone(), send_rx.clone(), adapt_stop_rx.clone());
+            spawn_in(s, ab, "zstd-adapt".into(), move || adapt_zstd(sh, max, level, compressed, &cq, &sq, &stop));
         }
         for idx in 0..p.streams {
             let (rx, retx) = (send_rx.clone(), retx_tx.clone());
             spawn_in(s, ab, format!("tx-stream-{idx}"), move || stream_worker(sh, idx, conns, rx, retx));
         }
-        drop((comp_tx, comp_rx, send_tx, send_rx, win_tx, done_rx, unit_rx));
+        drop((comp_tx, comp_rx, send_tx, send_rx, win_tx, done_rx, unit_rx, adapt_stop_rx));
 
         let r = coordinate(ctrl, sh, &win_rx, &retx_tx, readers);
+        drop(adapt_stop);
         if let Err(e) = &r {
             ab.trigger(format!("{e:#}"));
         }
@@ -952,14 +964,27 @@ fn truncate(s: &str, max: usize) -> &str {
     &s[..end]
 }
 
-fn zstd_worker(sh: &Shared, rx: Receiver<Block>, tx: Sender<Block>) -> Result<()> {
-    let mut c = Compressor::new(sh.p.zstd_level, sh.pool.buf_len())?;
+fn zstd_worker(
+    sh: &Shared,
+    rx: Receiver<Block>,
+    tx: Sender<Block>,
+    level: &AtomicU8,
+    compressed: &AtomicU64,
+) -> Result<()> {
+    let mut mine = level.load(Ordering::Relaxed);
+    let mut c = Compressor::new(mine as i32, sh.pool.buf_len())?;
     while let Some(mut b) = abort::recv(&rx, &sh.ab)? {
+        let want = level.load(Ordering::Relaxed);
+        if want != mine {
+            c.set_level(want as i32)?;
+            mine = want;
+        }
         let all_incompressible = b.chunk_bytes > 0 && b.compressible_bytes == 0;
         let (d, n) = c.process(&mut b.buf, b.raw_len, all_incompressible)?;
         b.len = n;
         b.flags = if b.retransmit { bflag::RETRANSMIT } else { 0 };
         if d.compressed() {
+            compressed.fetch_add(1, Ordering::Relaxed);
             b.flags |= bflag::COMPRESSED;
             b.comp = comp_algo::ZSTD;
         } else {
@@ -969,6 +994,76 @@ fn zstd_worker(sh: &Shared, rx: Receiver<Block>, tx: Sender<Block>) -> Result<()
         abort::send(&tx, b, &sh.ab)?;
     }
     Ok(())
+}
+
+/// The adaptive controller's decision for the next 2 s (design auto-tune §5), given the
+/// average fill of the send queue and of the compression queue (0..=1) over the last 2 s and
+/// the blocks compressed in that time. Steps through [`tune::LEVELS`], within `1..=max`.
+pub(crate) fn next_level(cur: u8, max: u8, send_fill: f64, comp_fill: f64, compressed_blocks: u64) -> u8 {
+    let max = max.max(1);
+    let cur = cur.clamp(1, max);
+    let next = if send_fill >= 0.75 && compressed_blocks > 0 {
+        // Network-bound: spend CPU to send fewer bytes.
+        tune::LEVELS.iter().copied().find(|&l| l > cur).map_or(cur, |l| l.min(max))
+    } else if send_fill <= 0.25 && comp_fill >= 0.75 {
+        // CPU-bound: compress faster.
+        tune::LEVELS.iter().rev().copied().find(|&l| l < cur).unwrap_or(1)
+    } else {
+        cur
+    };
+    next.clamp(1, max)
+}
+
+/// The adaptive controller's sampling period and decision period.
+const ADAPT_SAMPLE: Duration = Duration::from_millis(100);
+const ADAPT_DECIDE: Duration = Duration::from_secs(2);
+
+/// Adaptive zstd (design auto-tune §5): sample both queues every 100 ms, move the shared
+/// level every 2 s, until `stop` is closed.
+fn adapt_zstd(
+    sh: &Shared,
+    max: u8,
+    level: &AtomicU8,
+    compressed: &AtomicU64,
+    comp_q: &Receiver<Block>,
+    send_q: &Receiver<Block>,
+    stop: &Receiver<()>,
+) -> Result<()> {
+    let (mut send_sum, mut comp_sum, mut samples) = (0.0, 0.0, 0u32);
+    let mut window_start = Instant::now();
+    let mut compressed_before = compressed.load(Ordering::Relaxed);
+    loop {
+        match stop.recv_timeout(ADAPT_SAMPLE) {
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+            _ => return Ok(()),
+        }
+        if sh.ab.is_set() {
+            return Ok(());
+        }
+        send_sum += send_q.len() as f64 / SEND_QUEUE as f64;
+        comp_sum += comp_q.len() as f64 / COMP_QUEUE as f64;
+        samples += 1;
+        if window_start.elapsed() < ADAPT_DECIDE {
+            continue;
+        }
+        let now_compressed = compressed.load(Ordering::Relaxed);
+        let cur = level.load(Ordering::Relaxed);
+        let n = samples.max(1) as f64;
+        let next = next_level(cur, max, send_sum / n, comp_sum / n, now_compressed - compressed_before);
+        if next != cur {
+            log::debug!(
+                "[{}] zstd level {cur} -> {next} (send queue {:.0}%, compression queue {:.0}%)",
+                sh.p.label,
+                100.0 * send_sum / n,
+                100.0 * comp_sum / n
+            );
+            level.store(next, Ordering::Relaxed);
+            sh.stats.zstd_level.store(next as u64, Ordering::Relaxed);
+        }
+        (send_sum, comp_sum, samples) = (0.0, 0.0, 0);
+        compressed_before = now_compressed;
+        window_start = Instant::now();
+    }
 }
 
 fn write_block(sock: &mut TcpStream, b: &Block, hash: u64) -> std::io::Result<()> {
@@ -1058,6 +1153,35 @@ mod tests {
 
     fn flight() -> Flight {
         Flight::new(Arc::new(BlockMeta { segs: Vec::new(), chunk_bytes: 0, commits: 0 }))
+    }
+
+    #[test]
+    fn next_level_steps() {
+        // Network-bound (send queue full) and compressing: one step up.
+        assert_eq!(next_level(1, 9, 0.9, 0.1, 5), 3);
+        assert_eq!(next_level(3, 9, 0.75, 0.0, 1), 6);
+        assert_eq!(next_level(6, 9, 1.0, 1.0, 1), 9);
+        // CPU-bound (send queue empty, compression queue full): one step down.
+        assert_eq!(next_level(9, 9, 0.1, 0.9, 5), 6);
+        assert_eq!(next_level(3, 9, 0.25, 0.75, 0), 1);
+        // In between: stay.
+        assert_eq!(next_level(3, 9, 0.5, 0.9, 5), 3);
+        assert_eq!(next_level(3, 9, 0.1, 0.5, 5), 3);
+        // Nothing was compressed (incompressible data): raising the level is pointless.
+        assert_eq!(next_level(1, 9, 1.0, 0.0, 0), 1);
+        // The cap.
+        assert_eq!(next_level(9, 9, 1.0, 0.0, 5), 9);
+        assert_eq!(next_level(3, 5, 1.0, 0.0, 5), 5);
+        assert_eq!(next_level(5, 5, 1.0, 0.0, 5), 5);
+        assert_eq!(next_level(6, 3, 0.5, 0.5, 5), 3);
+        // The floor.
+        assert_eq!(next_level(1, 9, 0.0, 1.0, 5), 1);
+        assert_eq!(next_level(0, 9, 0.5, 0.5, 0), 1);
+        assert_eq!(next_level(1, 0, 1.0, 0.0, 5), 1);
+        // A level between the steps moves to the neighbouring step.
+        assert_eq!(next_level(5, 19, 1.0, 0.0, 5), 6);
+        assert_eq!(next_level(12, 19, 0.0, 1.0, 5), 9);
+        assert_eq!(next_level(12, 19, 1.0, 0.0, 5), 12);
     }
 
     #[test]
