@@ -407,8 +407,12 @@ pub(crate) fn install_cli_executable(source: &Path, layout: &Layout) -> Result<P
 }
 
 fn publish_program(from: &Path, to: &Path) -> std::io::Result<()> {
-    fsio::retry_replace(to, || fsio::publish_new_file(from, to))
+    fsio::retry_replace_within(to, PROGRAM_RETRY, || fsio::publish_new_file(from, to))
 }
+
+/// How long moving a program keeps trying while something holds it: an antivirus scanner can
+/// hold a program it has just seen written for seconds.
+const PROGRAM_RETRY: Duration = Duration::from_secs(10);
 
 /// A program that [`replace_programs`] put in place.
 #[derive(Debug)]
@@ -472,7 +476,7 @@ fn replace_programs(
                         "refusing to replace {}",
                         p.path.display()
                     );
-                    fsio::replace_file_retrying(&p.path, &p.backup)
+                    fsio::retry_replace_within(&p.backup, PROGRAM_RETRY, || fsio::replace_file(&p.path, &p.backup))
                         .with_context(|| format!("save {}", p.path.display()))?;
                     p.moved = true;
                 }
@@ -554,6 +558,9 @@ fn run_install_from_source(plan: &Plan, layout: &Layout, sys: &mut dyn System, p
 struct Undo {
     /// The sharing service was running and a stop was sent: start it again.
     restart: bool,
+    /// The new service was started (or a start was tried): stop it before putting the old
+    /// programs back.
+    started: bool,
     /// The programs an update replaced: put the old ones back.
     replaced: Vec<Replaced>,
 }
@@ -579,6 +586,11 @@ fn install_prepared(
         Err(error) => error,
     };
     let mut failed = Vec::new();
+    if undo.started
+        && let Err(e) = sys.stop_service(SERVICE_NAME)
+    {
+        failed.push(format!("failed to stop the new service: {e:#}"));
+    }
     if let Err(e) = restore_programs(&undo.replaced) {
         failed.push(format!("could not put the previous programs back; check {e}"));
     }
@@ -590,8 +602,9 @@ fn install_prepared(
     if failed.is_empty() { Err(error) } else { Err(error).context(failed.join("; ")) }
 }
 
-/// Stop the sharing service for an update unless another PC uses it. A 0.4.0-or-older service
-/// does not know the idle stop: it is stopped only if its process has no TCP connection.
+/// Stop the sharing service for an update unless another PC uses it. A service that does not
+/// start stopping on the idle stop (0.3.0 ignores it) is stopped only if its process has no
+/// TCP connection.
 /// `undo.restart` is set as soon as a stop was sent, even if waiting for it then fails.
 fn stop_for_update(sys: &mut dyn System, undo: &mut Undo) -> Result<()> {
     match sys.stop_if_idle(SERVICE_NAME)? {
@@ -682,6 +695,7 @@ fn install_steps(
         if let Err(e) = sys.firewall_add(&exe, port) {
             report.notes.push(format!("{FIREWALL_NOTE}: {e:#}"));
         }
+        undo.started = plan.update;
         sys.start_service(SERVICE_NAME)?;
     } else if !plan.update {
         sys.remove_service(SERVICE_NAME)?;
@@ -1631,6 +1645,22 @@ mod tests {
             sys.calls.clear();
             run_install(&p, &layout, &mut sys).unwrap();
             assert_eq!(programs(&layout), (b"new gui".to_vec(), b"new cli".to_vec()), "{failing}: retried");
+            let _ = fs::remove_dir_all(root);
+        }
+    }
+
+    /// A failure once the new service was started (or a start that timed out with it still
+    /// starting) stops it before the old programs go back, so the old service is the one that
+    /// starts and the new program does not keep serving from the stage.
+    #[test]
+    fn a_rollback_stops_the_new_service_before_restoring() {
+        for failing in ["start_service(tailpipe)", "register_uninstall"] {
+            let (root, layout, mut sys, p) = installed_with_service("stop-new");
+            sys.fail_once.push(failing.into());
+            assert!(run_install(&p, &layout, &mut sys).is_err());
+            let at = sys.calls.iter().position(|c| c == failing).unwrap();
+            assert_eq!(sys.calls[at + 1..], ["stop_service(tailpipe)", "start_service(tailpipe)"], "{failing}");
+            assert_eq!(programs(&layout), old_pair(), "{failing}");
             let _ = fs::remove_dir_all(root);
         }
     }

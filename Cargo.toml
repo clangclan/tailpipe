@@ -1,6 +1,6 @@
 [package]
 name = "tailpipe"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2024"
 description = "Tailpipe: bidirectional bulk file transfer over a Tailscale tailnet (TSFT protocol)"
 license = "AGPL-3.0-only"

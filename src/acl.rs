@@ -149,8 +149,10 @@ pub(crate) fn hold_plain_dir(path: &Path) -> std::io::Result<Option<std::fs::Fil
 
 /// Pin an untrusted input directory while the elevated updater reads its descendants.
 pub(crate) fn hold_update_source_dir(path: &Path) -> std::io::Result<Option<std::fs::File>> {
-    // Attribute-only handles do not participate in Windows' share-mode enforcement.
-    let f = open_secured(path, FILE_TRAVERSE, FILE_SHARE_READ)?;
+    // Leaving out FILE_SHARE_DELETE is what stops a rename or delete of the folder. Others may
+    // still read and write in it, and a program that has it open for writing does not make
+    // this open fail. (FILE_TRAVERSE counts as read access in share checks.)
+    let f = open_secured(path, FILE_TRAVERSE, FILE_SHARE_READ | FILE_SHARE_WRITE)?;
     Ok(look(&f)?.real_dir().then_some(f))
 }
 
@@ -651,6 +653,30 @@ mod tests {
         // SAFETY: on success `buf` starts with a TOKEN_OWNER whose SID points into `buf`.
         let owner = unsafe { &*(buf.as_ptr() as *const TOKEN_OWNER) };
         sid_string(owner.Owner).unwrap()
+    }
+
+    /// The pin on an update's source folder stops it being renamed, and can be taken while
+    /// another program has the folder open for writing (it then only stops renames too).
+    #[test]
+    fn the_update_source_pin_only_blocks_renames() {
+        let d = std::env::temp_dir().join(format!("tailpipe-acl-pin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let src = d.join("release");
+        std::fs::create_dir_all(&src).unwrap();
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_DELETE;
+        const FILE_ADD_FILE: u32 = 0x2;
+        let writer = std::fs::OpenOptions::new()
+            .access_mode(FILE_ADD_FILE)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(&src)
+            .unwrap();
+        let pin = hold_update_source_dir(&src).unwrap().expect("a real folder");
+        drop(writer);
+        assert!(std::fs::rename(&src, d.join("moved")).is_err(), "a pinned folder was renamed");
+        drop(pin);
+        std::fs::rename(&src, d.join("moved")).unwrap();
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// The current user's SID, from `whoami`.

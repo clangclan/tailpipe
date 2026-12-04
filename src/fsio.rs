@@ -268,16 +268,37 @@ pub fn replace_file_retrying(src: &Path, dst: &Path) -> io::Result<()> {
     retry_replace(dst, || replace_file(src, dst))
 }
 
+const BACKOFF_MS: [u64; 5] = [20, 50, 100, 200, 400];
+
 /// Retry the entire checked operation, so each rename uses a fresh validation.
-pub fn retry_replace(dst: &Path, mut replace: impl FnMut() -> io::Result<()>) -> io::Result<()> {
-    const BACKOFF_MS: [u64; 5] = [20, 50, 100, 200, 400];
-    let mut tries = BACKOFF_MS.iter();
+pub fn retry_replace(dst: &Path, replace: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    retry_with(dst, BACKOFF_MS.iter().copied().map(Duration::from_millis), replace)
+}
+
+/// [`retry_replace`] that keeps trying (every half second after the backoff) until `budget`
+/// would be passed: for programs, which antivirus scanners can hold for seconds after they
+/// were written.
+pub fn retry_replace_within(dst: &Path, budget: Duration, replace: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    let waits = BACKOFF_MS.iter().copied().chain(std::iter::repeat(500)).map(Duration::from_millis);
+    let mut spent = Duration::ZERO;
+    let waits = waits.take_while(move |w| {
+        spent += *w;
+        spent <= budget
+    });
+    retry_with(dst, waits, replace)
+}
+
+fn retry_with(
+    dst: &Path,
+    mut waits: impl Iterator<Item = Duration>,
+    mut replace: impl FnMut() -> io::Result<()>,
+) -> io::Result<()> {
     loop {
         match replace() {
-            Err(e) if is_transient(&e) => match tries.next() {
-                Some(ms) => {
-                    log::debug!("replacing {}: {e}; retrying in {ms} ms", dst.display());
-                    std::thread::sleep(Duration::from_millis(*ms));
+            Err(e) if is_transient(&e) => match waits.next() {
+                Some(wait) => {
+                    log::debug!("replacing {}: {e}; retrying in {wait:?}", dst.display());
+                    std::thread::sleep(wait);
                 }
                 None => return Err(e),
             },
@@ -313,6 +334,38 @@ pub fn remove_if_exists(path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A program just written may be held by an antivirus scanner for seconds: a replace with
+    /// a budget keeps trying that long, and gives up once it is spent.
+    #[cfg(windows)]
+    #[test]
+    fn a_replace_waits_out_a_hold_within_its_budget() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("tailpipe-fsio-budget-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (src, dst) = (dir.join("new"), dir.join("old"));
+        std::fs::write(&dst, b"old").unwrap();
+        let hold = || std::fs::OpenOptions::new().read(true).share_mode(0).open(&dst).unwrap();
+        std::fs::write(&src, b"new").unwrap();
+        let held = hold();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(1500));
+            drop(held);
+        });
+        let t = std::time::Instant::now();
+        retry_replace_within(&dst, Duration::from_secs(10), || replace_file(&src, &dst)).unwrap();
+        assert!(t.elapsed() >= Duration::from_secs(1), "{:?}", t.elapsed());
+        assert_eq!(std::fs::read(&dst).unwrap(), b"new");
+        release.join().unwrap();
+        std::fs::write(&src, b"newer").unwrap();
+        let held = hold();
+        let t = std::time::Instant::now();
+        assert!(retry_replace_within(&dst, Duration::from_millis(100), || replace_file(&src, &dst)).is_err());
+        assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+        drop(held);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[cfg(windows)]
     #[test]
