@@ -482,8 +482,8 @@ impl SizeStream {
         loop {
             let Some(s) = self.conn.as_mut() else { return SizeEvent::End };
             let problem = match read_msg(s) {
-                Ok(Msg::DirSize { file_id, bytes, files, done }) => match self.folders.get(&file_id) {
-                    Some(name) => return SizeEvent::Size(name.clone(), DirSize { bytes, files, done, partial: false }),
+                Ok(Msg::DirSize { file_id, bytes, files, done, partial }) => match self.folders.get(&file_id) {
+                    Some(name) => return SizeEvent::Size(name.clone(), DirSize { bytes, files, done, partial }),
                     // A file or an id that was not listed: not ours to show.
                     None => continue,
                 },

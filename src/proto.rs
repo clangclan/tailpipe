@@ -53,8 +53,17 @@ pub mod msg {
     /// Server -> client during `op::BENCH`: `ElapsedMs(4B)` `Bytes(8B)`, every 250 ms.
     pub const BENCH_REPORT: u8 = 0x0F;
     /// Server -> client after a LIST with `client_flag::DIR_SIZES` (0.4.1): `FileID(4B)`
-    /// `Bytes(8B)` `Files(8B)` `Done(1B)`, the size of a listed folder so far.
+    /// `Bytes(8B)` `Files(8B)` `Flags(1B)` (bit 0 done, bit 1 partial), the size of a listed
+    /// folder so far.
     pub const DIR_SIZE: u8 = 0x10;
+}
+
+/// `msg::DIR_SIZE` flags byte; any other bit set makes the message malformed.
+pub mod dir_size_flag {
+    /// The folder is finished.
+    pub const DONE: u8 = 0x1;
+    /// Some folder below could not be read, so the totals are a lower bound.
+    pub const PARTIAL: u8 = 0x2;
 }
 
 /// Control frame header flags.
@@ -390,12 +399,13 @@ pub enum Msg {
     },
     /// After a LIST with `client_flag::DIR_SIZES`, server -> client: everything below the
     /// listed folder `file_id` (its MANIFEST FileID) so far; `done` once that folder is
-    /// finished.
+    /// finished; `partial` when some folder below could not be read (a lower bound).
     DirSize {
         file_id: u32,
         bytes: u64,
         files: u64,
         done: bool,
+        partial: bool,
     },
 }
 
@@ -516,8 +526,9 @@ impl Msg {
                 b.u32(*elapsed_ms).u64(*bytes);
                 msg::BENCH_REPORT
             }
-            Msg::DirSize { file_id, bytes, files, done } => {
-                b.u32(*file_id).u64(*bytes).u64(*files).u8(*done as u8);
+            Msg::DirSize { file_id, bytes, files, done, partial } => {
+                let flags = (*done as u8) * dir_size_flag::DONE | (*partial as u8) * dir_size_flag::PARTIAL;
+                b.u32(*file_id).u64(*bytes).u64(*files).u8(flags);
                 msg::DIR_SIZE
             }
         };
@@ -638,12 +649,12 @@ impl Msg {
             msg::BENCH_REPORT => Msg::BenchReport { elapsed_ms: c.u32()?, bytes: c.u64()? },
             msg::DIR_SIZE => {
                 let (file_id, bytes, files) = (c.u32()?, c.u64()?, c.u64()?);
-                let done = match c.u8()? {
-                    0 => false,
-                    1 => true,
-                    d => bail!("DIR_SIZE Done must be 0 or 1, not {d}"),
-                };
-                Msg::DirSize { file_id, bytes, files, done }
+                let flags = c.u8()?;
+                let known = dir_size_flag::DONE | dir_size_flag::PARTIAL;
+                ensure!(flags & !known == 0, "DIR_SIZE flags 0x{flags:02x} has unknown bits");
+                let done = flags & dir_size_flag::DONE != 0;
+                let partial = flags & dir_size_flag::PARTIAL != 0;
+                Msg::DirSize { file_id, bytes, files, done, partial }
             }
             other => bail!("unknown control message type 0x{other:02x}"),
         };
@@ -872,17 +883,22 @@ mod tests {
 
     #[test]
     fn dir_size_roundtrip() {
-        roundtrip(Msg::DirSize { file_id: 0, bytes: 0, files: 0, done: false });
-        roundtrip(Msg::DirSize { file_id: 7, bytes: 5 << 40, files: 123_456, done: true });
-        roundtrip(Msg::DirSize { file_id: u32::MAX, bytes: u64::MAX, files: u64::MAX, done: true });
-        let (t, f, payload) = Msg::DirSize { file_id: 1, bytes: 2, files: 3, done: true }.encode().unwrap();
+        let size = |file_id, bytes, files, done, partial| Msg::DirSize { file_id, bytes, files, done, partial };
+        roundtrip(size(0, 0, 0, false, false));
+        roundtrip(size(7, 5 << 40, 123_456, true, false));
+        roundtrip(size(8, 5, 6, false, true));
+        roundtrip(size(u32::MAX, u64::MAX, u64::MAX, true, true));
+        let flags = |done, partial| size(1, 2, 3, done, partial).encode().unwrap().2[20];
+        assert_eq!([flags(false, false), flags(true, false), flags(false, true), flags(true, true)], [0, 1, 2, 3]);
+        let (t, f, payload) = size(1, 2, 3, true, false).encode().unwrap();
         assert_eq!((t, f, payload.len()), (msg::DIR_SIZE, 0, 21));
-        assert_eq!(payload[20], 1);
         assert!(Msg::decode(t, f, &payload[..20]).is_err(), "short payload");
-        let mut bad = payload.clone();
-        bad[20] = 2;
-        let e = Msg::decode(t, f, &bad).unwrap_err();
-        assert!(format!("{e:#}").contains("Done"), "{e:#}");
+        for bit in 2..8 {
+            let mut bad = payload.clone();
+            bad[20] |= 1 << bit;
+            let e = Msg::decode(t, f, &bad).unwrap_err();
+            assert!(format!("{e:#}").contains("flags"), "{e:#}");
+        }
         let mut long = payload;
         long.push(0);
         assert!(Msg::decode(t, f, &long).is_err(), "trailing byte");

@@ -918,7 +918,7 @@ fn send_sizes(inner: &Inner, s: &mut TcpStream, dir: &Path, entries: &[FileEntry
     let slow = inner.cfg.dev.dir_size_slow_ms.map(Duration::from_millis);
     let stopping = || inner.stopping.load(Ordering::SeqCst);
     let send = |s: &mut TcpStream, file_id: u32, d: crate::dirsize::DirSize| {
-        write_msg(s, &Msg::DirSize { file_id, bytes: d.bytes, files: d.files, done: d.done })
+        write_msg(s, &Msg::DirSize { file_id, bytes: d.bytes, files: d.files, done: d.done, partial: d.partial })
     };
     for e in entries.iter().filter(|e| e.is_dir()) {
         let path = dir.join(&e.rel_path);

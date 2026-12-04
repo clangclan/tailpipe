@@ -241,7 +241,7 @@ fn an_old_server_sends_no_sizes() {
 #[test]
 fn stray_sizes_are_ignored_and_other_messages_end_the_stream() {
     init_log();
-    let size = |file_id, bytes, done| Msg::DirSize { file_id, bytes, files: 1, done };
+    let size = |file_id, bytes, done| Msg::DirSize { file_id, bytes, files: 1, done, partial: false };
     let after = vec![
         size(1, 10, true),  // a file
         size(99, 10, true), // not listed
