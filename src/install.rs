@@ -14,7 +14,7 @@ use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
 use crate::acl::Secured;
 use crate::config::{self, Config, TransferConfig};
-use crate::service::{self, FIREWALL_RULE, LEGACY_RULE, LEGACY_SERVICE, SERVICE_NAME};
+use crate::service::{self, FIREWALL_RULE, IdleStop, LEGACY_RULE, LEGACY_SERVICE, SERVICE_NAME};
 use crate::{fsio, update};
 
 /// The GUI program; the service runs it as `tailpipe.exe service-run --config <file>`.
@@ -125,8 +125,12 @@ pub trait System {
     fn remove_service(&mut self, name: &str) -> Result<bool>;
     /// Ok when the service is not installed or already stopped.
     fn stop_service(&mut self, name: &str) -> Result<()>;
-    /// Atomically refuse the update if a remote transfer already owns a slot.
-    fn stop_service_for_update(&mut self, name: &str) -> Result<bool>;
+    /// Ask the service to stop only if no other PC uses it ([`service::request_stop_if_idle`]).
+    fn stop_if_idle(&mut self, name: &str) -> Result<IdleStop>;
+    /// Wait for a service that accepted a stop to be stopped.
+    fn wait_stopped(&mut self, name: &str) -> Result<()>;
+    /// ESTABLISHED TCP connections of the running service's process (0 = not running).
+    fn service_connections(&mut self, name: &str) -> Result<usize>;
     /// Create, or update an existing, Tailpipe service running `exe` with `config`.
     fn install_service(&mut self, exe: &Path, config: &Path) -> Result<()>;
     fn start_service(&mut self, name: &str) -> Result<()>;
@@ -171,8 +175,14 @@ pub struct Installed {
 pub struct WinSystem;
 
 impl System for WinSystem {
-    fn stop_service_for_update(&mut self, name: &str) -> Result<bool> {
-        service::stop_for_update(name, Duration::from_secs(20))
+    fn stop_if_idle(&mut self, name: &str) -> Result<IdleStop> {
+        service::request_stop_if_idle(name, Duration::from_secs(20))
+    }
+    fn wait_stopped(&mut self, name: &str) -> Result<()> {
+        service::wait_stopped(name, Duration::from_secs(20))
+    }
+    fn service_connections(&mut self, name: &str) -> Result<usize> {
+        service::service_connections(name)
     }
     fn remove_service(&mut self, name: &str) -> Result<bool> {
         service::remove_service(name)
@@ -387,23 +397,52 @@ fn publish_program(from: &Path, to: &Path) -> std::io::Result<()> {
     fsio::retry_replace(to, || fsio::publish_new_file(from, to))
 }
 
-/// Save both originals before publishing the replacements. Restore the originals on failure.
+/// A program that [`replace_programs`] put in place.
+#[derive(Debug)]
+struct Replaced {
+    path: PathBuf,
+    staged: PathBuf,
+    backup: PathBuf,
+    /// An original was saved at `backup`.
+    moved: bool,
+    published: bool,
+}
+
+impl Replaced {
+    /// Put the replacement back in the stage and the original back in place.
+    fn restore(&self) -> std::io::Result<()> {
+        if self.published {
+            publish_program(&self.path, &self.staged)?;
+        }
+        if self.moved {
+            publish_program(&self.backup, &self.path)?;
+        }
+        Ok(())
+    }
+}
+
+/// Undo [`replace_programs`], last first. `Err` names the files that could not be restored.
+fn restore_programs(programs: &[Replaced]) -> std::result::Result<(), String> {
+    let failed: Vec<String> = programs
+        .iter()
+        .rev()
+        .filter_map(|p| p.restore().err().map(|e| format!("{}: {e}", p.backup.display())))
+        .collect();
+    if failed.is_empty() { Ok(()) } else { Err(failed.join(", ")) }
+}
+
+/// Save both originals (as `<name>.old`) before publishing the replacements. Restore the
+/// originals on failure. On success the replaced programs are returned, to undo a later
+/// failure with [`restore_programs`].
 fn replace_programs(
     stage: &ProgramStage,
     program_dir: &Path,
     names: &[&str],
     publish: impl Fn(&Path, &Path) -> std::io::Result<()>,
-) -> Result<()> {
-    struct Program {
-        path: PathBuf,
-        staged: PathBuf,
-        backup: PathBuf,
-        moved: bool,
-        published: bool,
-    }
+) -> Result<Vec<Replaced>> {
     let mut programs: Vec<_> = names
         .iter()
-        .map(|name| Program {
+        .map(|name| Replaced {
             path: program_dir.join(name),
             staged: stage.0.join(name),
             backup: program_dir.join(format!("{name}.old")),
@@ -434,28 +473,13 @@ fn replace_programs(
         }
         Ok(())
     })();
-    if let Err(error) = result {
-        let mut recovery = Vec::new();
-        for p in programs.iter().rev() {
-            let restore = (|| -> std::io::Result<()> {
-                if p.published {
-                    publish_program(&p.path, &p.staged)?;
-                }
-                if p.moved {
-                    publish_program(&p.backup, &p.path)?;
-                }
-                Ok(())
-            })();
-            if let Err(e) = restore {
-                recovery.push(format!("{}: {e}", p.backup.display()));
-            }
-        }
-        if !recovery.is_empty() {
-            return Err(error).context(format!("rollback failed; check {}", recovery.join(", ")));
-        }
-        return Err(error);
+    match result {
+        Ok(()) => Ok(programs),
+        Err(error) => match restore_programs(&programs) {
+            Ok(()) => Err(error),
+            Err(failed) => Err(error).context(format!("rollback failed; check {failed}")),
+        },
     }
-    Ok(())
 }
 
 fn remove_if_present(path: &Path) -> Result<()> {
@@ -512,6 +536,22 @@ fn run_install_from_source(plan: &Plan, layout: &Layout, sys: &mut dyn System, p
     install_prepared(plan, layout, sys, &stage, &names, env!("CARGO_PKG_VERSION"))
 }
 
+/// What [`install_steps`] changed so far, for [`install_prepared`] to undo on failure.
+#[derive(Default)]
+struct Undo {
+    /// The sharing service was running and a stop was sent: start it again.
+    restart: bool,
+    /// The programs an update replaced: put the old ones back.
+    replaced: Vec<Replaced>,
+}
+
+/// Install the staged `names` with `plan`. An update that fails after it stopped the sharing
+/// service leaves the PC as it was: the old programs in place (if they were replaced) and the
+/// old service started again, so the same update can be tried again.
+///
+/// The old service is started with the registration the failed attempt left; that is the same
+/// command line in every release so far. A release that changes the service's registration must
+/// restore the old one here.
 fn install_prepared(
     plan: &Plan,
     layout: &Layout,
@@ -519,6 +559,57 @@ fn install_prepared(
     stage: &ProgramStage,
     names: &[&str],
     version: &str,
+) -> Result<Report> {
+    let mut undo = Undo::default();
+    let error = match install_steps(plan, layout, sys, stage, names, version, &mut undo) {
+        Ok(report) => return Ok(report),
+        Err(error) => error,
+    };
+    let mut failed = Vec::new();
+    if let Err(e) = restore_programs(&undo.replaced) {
+        failed.push(format!("could not put the previous programs back; check {e}"));
+    }
+    if undo.restart
+        && let Err(e) = sys.start_service(SERVICE_NAME)
+    {
+        failed.push(format!("failed to restart the previous service: {e:#}"));
+    }
+    if failed.is_empty() { Err(error) } else { Err(error).context(failed.join("; ")) }
+}
+
+/// Stop the sharing service for an update unless another PC uses it. A 0.4.0-or-older service
+/// does not know the idle stop: it is stopped only if its process has no TCP connection.
+/// `undo.restart` is set as soon as a stop was sent, even if waiting for it then fails.
+fn stop_for_update(sys: &mut dyn System, undo: &mut Undo) -> Result<()> {
+    match sys.stop_if_idle(SERVICE_NAME)? {
+        IdleStop::NotRunning => Ok(()),
+        IdleStop::Busy => bail!(service::BUSY_FOR_UPDATE),
+        IdleStop::Accepted => {
+            undo.restart = true;
+            sys.wait_stopped(SERVICE_NAME)
+        }
+        IdleStop::Unsupported => {
+            let connections = sys
+                .service_connections(SERVICE_NAME)
+                .context("공유 서비스가 사용 중인지 확인하지 못해 업데이트하지 않았습니다")?;
+            if connections > 0 {
+                log::info!("the old sharing service has {connections} connection(s): update refused");
+                bail!(service::BUSY_FOR_UPDATE);
+            }
+            undo.restart = true;
+            sys.stop_service(SERVICE_NAME)
+        }
+    }
+}
+
+fn install_steps(
+    plan: &Plan,
+    layout: &Layout,
+    sys: &mut dyn System,
+    stage: &ProgramStage,
+    names: &[&str],
+    version: &str,
+    undo: &mut Undo,
 ) -> Result<Report> {
     // An update keeps the service as the machine has it, whatever the window thought.
     let keep_service = plan.update && sys.service_installed(SERVICE_NAME)?;
@@ -528,39 +619,28 @@ fn install_prepared(
         Config::load(&config)?;
     }
     let mut report = Report::default();
-    let resume = if plan.update {
-        // Only the running service knows whether it has transfers in flight.
-        sys.stop_service_for_update(SERVICE_NAME)?
+    if plan.update {
+        stop_for_update(sys, undo)?;
     } else {
         retire_legacy_service(sys, &mut report)?;
         sys.stop_service(SERVICE_NAME)?;
-        false
-    };
-    let port = (|| {
-        // Finish the config preparation before committing either executable.
-        let keep = share_roots(&config, plan.share.as_ref().map(|s| s.root.as_str()));
-        let secured = sys.secure_dir(&layout.data_dir, &keep)?;
-        report.notes.extend(secured_notes(&layout.data_dir, &secured));
-        if !(plan.update && config.exists()) {
-            let base = Config::load(&config).unwrap_or_default();
-            sys.write_config(&config, render(&plan_config(plan, base))?.as_bytes())?;
-        }
-        let port = if serve { Some(Config::load(&config)?.port) } else { None };
-        if plan.update {
-            retire_legacy_service(sys, &mut report)?;
-        }
-        replace_programs(stage, &layout.program_dir, names, publish_program)?;
-        Ok(port)
-    })();
-    let port = match port {
-        Ok(port) => port,
-        Err(error) => {
-            if resume && let Err(e) = sys.start_service(SERVICE_NAME) {
-                return Err(error).context(format!("failed to restart the previous service: {e:#}"));
-            }
-            return Err(error);
-        }
-    };
+    }
+    // Finish the config preparation before committing either executable.
+    let keep = share_roots(&config, plan.share.as_ref().map(|s| s.root.as_str()));
+    let secured = sys.secure_dir(&layout.data_dir, &keep)?;
+    report.notes.extend(secured_notes(&layout.data_dir, &secured));
+    if !(plan.update && config.exists()) {
+        let base = Config::load(&config).unwrap_or_default();
+        sys.write_config(&config, render(&plan_config(plan, base))?.as_bytes())?;
+    }
+    let port = if serve { Some(Config::load(&config)?.port) } else { None };
+    if plan.update {
+        retire_legacy_service(sys, &mut report)?;
+    }
+    let replaced = replace_programs(stage, &layout.program_dir, names, publish_program)?;
+    if plan.update {
+        undo.replaced = replaced;
+    }
     // 5. Shortcuts: not worth failing the install over.
     let exe = layout.exe();
     if let Err(e) = write_shortcut(&layout.start_menu_lnk, &exe) {
@@ -576,12 +656,12 @@ fn install_prepared(
     if let Err(e) = desktop {
         report.notes.push(format!("바탕 화면 바로가기를 바꾸지 못했습니다: {e:#}"));
     }
-    // 6. Installed apps.
-    sys.register_uninstall(&UninstallInfo {
-        exe: exe.clone(),
-        version: version.into(),
-        size_kb: dir_size_kb(&layout.program_dir),
-    })?;
+    // 6. Installed apps. An update writes its version last, once the new service runs: an
+    //    update rolled back must still show the old version, or trying it again is refused.
+    let info = UninstallInfo { exe: exe.clone(), version: version.into(), size_kb: dir_size_kb(&layout.program_dir) };
+    if !plan.update {
+        sys.register_uninstall(&info)?;
+    }
     // 7. The service serves the shared folder. An update leaves it as it was: reinstalled and
     //    started if it exists, absent if it is absent.
     if let Some(port) = port {
@@ -593,6 +673,9 @@ fn install_prepared(
     } else if !plan.update {
         sys.remove_service(SERVICE_NAME)?;
         sys.firewall_delete(FIREWALL_RULE);
+    }
+    if plan.update {
+        sys.register_uninstall(&info)?;
     }
     Ok(report)
 }
@@ -1112,12 +1195,40 @@ mod tests {
         secured: Option<Secured>,
         /// The `keep` paths of the last `secure_dir`.
         keep: Vec<PathBuf>,
+        /// What `stop_if_idle` answers (`None` = `Accepted` with a service, else `NotRunning`).
+        idle_stop: Option<IdleStop>,
+        /// What `service_connections` answers.
+        connections: usize,
+        /// Calls (as recorded in `calls`) that fail once.
+        fail_once: Vec<String>,
+    }
+
+    impl FakeSystem {
+        /// Record `call`; an error if it is in `fail_once` (taken out: the next one works).
+        fn call(&mut self, call: String) -> Result<()> {
+            self.calls.push(call.clone());
+            match self.fail_once.iter().position(|c| *c == call) {
+                Some(i) => {
+                    self.fail_once.remove(i);
+                    bail!("{call} failed")
+                }
+                None => Ok(()),
+            }
+        }
     }
 
     impl System for FakeSystem {
-        fn stop_service_for_update(&mut self, name: &str) -> Result<bool> {
-            self.calls.push(format!("stop_service_for_update({name})"));
-            Ok(self.service.is_some())
+        fn stop_if_idle(&mut self, name: &str) -> Result<IdleStop> {
+            self.call(format!("stop_if_idle({name})"))?;
+            let running = if self.service.is_some() { IdleStop::Accepted } else { IdleStop::NotRunning };
+            Ok(self.idle_stop.unwrap_or(running))
+        }
+        fn wait_stopped(&mut self, name: &str) -> Result<()> {
+            self.call(format!("wait_stopped({name})"))
+        }
+        fn service_connections(&mut self, name: &str) -> Result<usize> {
+            self.call(format!("service_connections({name})"))?;
+            Ok(self.connections)
         }
         fn secure_dir(&mut self, dir: &Path, keep: &[PathBuf]) -> Result<Secured> {
             let had_config = dir.join(config::FILE_NAME).exists();
@@ -1135,17 +1246,15 @@ mod tests {
             Ok(name == crate::service::LEGACY_SERVICE)
         }
         fn stop_service(&mut self, name: &str) -> Result<()> {
-            self.calls.push(format!("stop_service({name})"));
-            Ok(())
+            self.call(format!("stop_service({name})"))
         }
         fn install_service(&mut self, exe: &Path, config: &Path) -> Result<()> {
-            self.calls.push("install_service".into());
+            self.call("install_service".into())?;
             self.service = Some((exe.into(), config.into()));
             Ok(())
         }
         fn start_service(&mut self, name: &str) -> Result<()> {
-            self.calls.push(format!("start_service({name})"));
-            Ok(())
+            self.call(format!("start_service({name})"))
         }
         fn firewall_add(&mut self, _exe: &Path, port: u16) -> Result<()> {
             self.calls.push(format!("firewall_add({port})"));
@@ -1158,7 +1267,7 @@ mod tests {
             self.calls.push(format!("firewall_delete({rule})"));
         }
         fn register_uninstall(&mut self, info: &UninstallInfo) -> Result<()> {
-            self.calls.push("register_uninstall".into());
+            self.call("register_uninstall".into())?;
             self.uninstall = Some(info.clone());
             Ok(())
         }
@@ -1299,15 +1408,124 @@ mod tests {
         assert!(run_install(&p, &layout, &mut sys).is_err());
         assert_eq!(
             sys.calls,
-            ["stop_service_for_update(tailpipe)", "secure_dir(config=true)", "start_service(tailpipe)"]
+            ["stop_if_idle(tailpipe)", "wait_stopped(tailpipe)", "secure_dir(config=true)", "start_service(tailpipe)"]
         );
         sys.calls.clear();
         sys.service = None;
         assert!(run_install(&p, &layout, &mut sys).is_err());
-        assert_eq!(sys.calls, ["stop_service_for_update(tailpipe)", "secure_dir(config=true)"]);
+        assert_eq!(sys.calls, ["stop_if_idle(tailpipe)", "secure_dir(config=true)"]);
         assert_eq!(fs::read(layout.exe()).unwrap(), b"MZ gui");
         assert_eq!(fs::read(layout.program_dir.join(CLI_EXE)).unwrap(), b"MZ cli");
         fs::remove_dir_all(root).unwrap();
+    }
+
+    /// An installed copy ("MZ gui"/"MZ cli") with a running service, and a new pair to update to.
+    fn installed_with_service(name: &str) -> (PathBuf, Layout, FakeSystem, Plan) {
+        let (root, layout) = setup(name);
+        let p = plan(&generate_psk(), share(), false, false);
+        let mut sys = FakeSystem::default();
+        run_install(&p, &layout, &mut sys).unwrap();
+        fs::write(layout.source_dir.join(GUI_EXE), b"new gui").unwrap();
+        fs::write(layout.source_dir.join(CLI_EXE), b"new cli").unwrap();
+        sys.service_exists = true;
+        sys.calls.clear();
+        (root, layout, sys, Plan { update: true, ..p })
+    }
+
+    fn programs(layout: &Layout) -> (Vec<u8>, Vec<u8>) {
+        (fs::read(layout.exe()).unwrap(), fs::read(layout.program_dir.join(CLI_EXE)).unwrap())
+    }
+
+    fn old_pair() -> (Vec<u8>, Vec<u8>) {
+        (b"MZ gui".to_vec(), b"MZ cli".to_vec())
+    }
+
+    /// A 0.4.0-or-older service does not know the idle stop: with no connection it gets a
+    /// plain stop and the update goes on.
+    #[test]
+    fn an_idle_old_service_gets_a_plain_stop() {
+        let (root, layout, mut sys, p) = installed_with_service("old-idle");
+        sys.idle_stop = Some(IdleStop::Unsupported);
+        run_install(&p, &layout, &mut sys).unwrap();
+        assert_eq!(
+            sys.calls[..4],
+            [
+                "stop_if_idle(tailpipe)",
+                "service_connections(tailpipe)",
+                "stop_service(tailpipe)",
+                "secure_dir(config=true)"
+            ]
+        );
+        assert_eq!(sys.calls.last().unwrap(), "register_uninstall");
+        assert!(sys.calls.iter().any(|c| c == "start_service(tailpipe)"));
+        assert_eq!(programs(&layout), (b"new gui".to_vec(), b"new cli".to_vec()));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// An old service with a connection, or a new one that says it is busy, refuses the update
+    /// before anything is stopped or replaced.
+    #[test]
+    fn a_service_in_use_refuses_the_update() {
+        for (answer, connections, calls) in [
+            (IdleStop::Unsupported, 2, &["stop_if_idle(tailpipe)", "service_connections(tailpipe)"][..]),
+            (IdleStop::Busy, 0, &["stop_if_idle(tailpipe)"][..]),
+        ] {
+            let (root, layout, mut sys, p) = installed_with_service("in-use");
+            sys.idle_stop = Some(answer);
+            sys.connections = connections;
+            let err = format!("{:#}", run_install(&p, &layout, &mut sys).unwrap_err());
+            assert!(err.contains("다른 PC가 공유 서비스를 사용 중입니다"), "{err}");
+            assert_eq!(sys.calls, calls, "{answer:?}");
+            assert_eq!(programs(&layout), old_pair());
+            let _ = fs::remove_dir_all(root);
+        }
+        // Connections that cannot be counted: refused too, nothing stopped.
+        let (root, layout, mut sys, p) = installed_with_service("in-use-unknown");
+        sys.idle_stop = Some(IdleStop::Unsupported);
+        sys.fail_once.push("service_connections(tailpipe)".into());
+        assert!(run_install(&p, &layout, &mut sys).is_err());
+        assert_eq!(sys.calls, ["stop_if_idle(tailpipe)", "service_connections(tailpipe)"]);
+        assert_eq!(programs(&layout), old_pair());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// A service that accepted the stop but did not stop in time is started again.
+    #[test]
+    fn a_stop_that_fails_after_it_was_accepted_restarts_the_service() {
+        for (answer, failing) in
+            [(IdleStop::Accepted, "wait_stopped(tailpipe)"), (IdleStop::Unsupported, "stop_service(tailpipe)")]
+        {
+            let (root, layout, mut sys, p) = installed_with_service("stop-timeout");
+            sys.idle_stop = Some(answer);
+            sys.fail_once.push(failing.into());
+            assert!(run_install(&p, &layout, &mut sys).is_err());
+            assert_eq!(sys.calls.last().unwrap(), "start_service(tailpipe)", "{:?}", sys.calls);
+            assert!(sys.calls.contains(&failing.to_string()));
+            assert!(!sys.calls.iter().any(|c| c.starts_with("secure_dir")), "{:?}", sys.calls);
+            assert_eq!(programs(&layout), old_pair());
+            let _ = fs::remove_dir_all(root);
+        }
+    }
+
+    /// Once the programs are replaced, a later failure (the service cannot be registered, the
+    /// new service will not start, Installed apps cannot be written) puts the old pair back and
+    /// starts the old service; the same update can then be tried again.
+    #[test]
+    fn a_failure_after_replacing_restores_the_old_pair_and_service() {
+        for failing in ["install_service", "start_service(tailpipe)", "register_uninstall"] {
+            let (root, layout, mut sys, p) = installed_with_service("late-failure");
+            let registered = sys.uninstall.clone();
+            sys.fail_once.push(failing.into());
+            let err = format!("{:#}", run_install(&p, &layout, &mut sys).unwrap_err());
+            assert!(err.contains(failing), "{failing}: {err}");
+            assert_eq!(programs(&layout), old_pair(), "{failing}");
+            assert_eq!(sys.calls.last().unwrap(), "start_service(tailpipe)", "{failing}: {:?}", sys.calls);
+            assert_eq!(sys.uninstall, registered, "{failing}: Installed apps still shows the old version");
+            sys.calls.clear();
+            run_install(&p, &layout, &mut sys).unwrap();
+            assert_eq!(programs(&layout), (b"new gui".to_vec(), b"new cli".to_vec()), "{failing}: retried");
+            let _ = fs::remove_dir_all(root);
+        }
     }
 
     fn plan(psk: &str, share: Option<Share>, desktop: bool, update: bool) -> Plan {
@@ -1397,7 +1615,7 @@ mod tests {
         sys.service_exists = true;
         run_install(&plan(&generate_psk(), None, false, true), &l, &mut sys).unwrap();
         let tail = &sys.calls[sys.calls.len() - 4..];
-        assert_eq!(tail, ["register_uninstall", "install_service", "firewall_add(47811)", "start_service(tailpipe)"]);
+        assert_eq!(tail, ["install_service", "firewall_add(47811)", "start_service(tailpipe)", "register_uninstall"]);
         assert!(!sys.calls.iter().any(|c| c == "remove_service(tailpipe)" || c == "firewall_delete(Tailpipe)"));
 
         sys.calls.clear();
