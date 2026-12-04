@@ -8,9 +8,9 @@ use eframe::egui::{self, Align2, Color32, FontId, Id, Rect, Sense, Stroke, Ui, p
 use egui_phosphor::regular as icon;
 
 use super::fmt;
-use super::source::Dir;
 #[cfg(test)]
 use super::source::Entry;
+use super::source::{Dir, DirSize};
 use super::theme::{INDENT, Palette, ROW_H};
 
 pub type NodeId = usize;
@@ -66,8 +66,22 @@ pub struct Node {
     pub load: Load,
     /// Set when the listing was cut short: the full count.
     pub truncated: Option<u64>,
+    /// A folder's size (everything below it), as far as it is known.
+    pub dir_size: Option<DirSize>,
+    /// The sizes of this folder's subfolders are still coming.
+    sizes_coming: bool,
     generation: u64,
     alive: bool,
+}
+
+/// What the size column shows for a node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shown {
+    File(u64),
+    /// A folder's totals; still growing unless `done`.
+    Dir(DirSize),
+    /// The folder's size is coming but nothing is known yet.
+    Pending,
 }
 
 /// One drawn line.
@@ -161,6 +175,8 @@ impl TreeModel {
                 expanded: false,
                 load: Load::NotLoaded,
                 truncated: None,
+                dir_size: None,
+                sizes_coming: false,
                 generation: 0,
                 alive: true,
             });
@@ -216,6 +232,8 @@ impl TreeModel {
                     expanded: false,
                     load: Load::NotLoaded,
                     truncated: None,
+                    dir_size: None,
+                    sizes_coming: false,
                     generation: 0,
                     alive: true,
                 }),
@@ -328,8 +346,14 @@ impl TreeModel {
         Some(req)
     }
 
-    /// The listing of `node` arrived. Results of an older request are ignored.
+    /// The listing of `node` arrived, without folder sizes. Results of an older request are ignored.
     pub fn apply(&mut self, node: NodeId, generation: u64, res: Result<Dir, String>) {
+        self.apply_listing(node, generation, res, false);
+    }
+
+    /// The listing of `node` arrived; `sized` when the sizes of its folders follow
+    /// ([`TreeModel::apply_size`], then [`TreeModel::sizes_end`]).
+    pub fn apply_listing(&mut self, node: NodeId, generation: u64, res: Result<Dir, String>, sized: bool) {
         let Some(n) = self.nodes.get(node) else { return };
         if !n.alive || n.generation != generation || n.load != Load::Loading {
             return;
@@ -370,6 +394,8 @@ impl TreeModel {
                             expanded: false,
                             load: Load::NotLoaded,
                             truncated: None,
+                            dir_size: None,
+                            sizes_coming: false,
                             generation: 0,
                             alive: true,
                         }),
@@ -383,9 +409,86 @@ impl TreeModel {
                 n.children = kids;
                 n.load = Load::Loaded;
                 n.truncated = (dir.total > entries.len() as u64).then_some(dir.total);
+                n.sizes_coming = sized;
             }
         }
         self.rebuild();
+    }
+
+    /// A subfolder size of `parent`'s listing `generation` arrived. Sizes of an older listing,
+    /// or of a folder no longer listed, are ignored.
+    pub fn apply_size(&mut self, parent: NodeId, generation: u64, name: &str, size: DirSize) {
+        let Some(n) = self.nodes.get(parent) else { return };
+        if !n.alive || n.generation != generation || n.load != Load::Loaded {
+            return;
+        }
+        // Children are in listing order: folders first, then by name (see `apply_listing`).
+        let key = (false, name.to_lowercase(), name);
+        let found = n.children.binary_search_by(|&c| {
+            let k = &self.nodes[c];
+            (!k.is_dir, k.name.to_lowercase(), k.name.as_str()).cmp(&key)
+        });
+        let Ok(i) = found else { return };
+        let c = n.children[i];
+        let k = &mut self.nodes[c];
+        // A finished size stays until the new walk has finished too.
+        if size.done || !k.dir_size.is_some_and(|s| s.done) {
+            k.dir_size = Some(size);
+        }
+    }
+
+    /// No more sizes will come for `parent`'s listing `generation`.
+    pub fn sizes_end(&mut self, parent: NodeId, generation: u64) {
+        let Some(n) = self.nodes.get_mut(parent) else { return };
+        if !n.alive || n.generation != generation {
+            return;
+        }
+        n.sizes_coming = false;
+        for i in 0..self.nodes[parent].children.len() {
+            let c = self.nodes[parent].children[i];
+            let k = &mut self.nodes[c];
+            if k.dir_size.is_some_and(|s| !s.done) {
+                // A walk that broke off: what it had counted is not the folder's size.
+                k.dir_size = None;
+            }
+        }
+    }
+
+    /// What the size column shows for `id`.
+    pub fn shown_size(&self, id: NodeId) -> Option<Shown> {
+        let n = &self.nodes[id];
+        if !n.is_dir {
+            return Some(Shown::File(n.size));
+        }
+        let Some(parent) = n.parent else { return self.children_total(id) };
+        match n.dir_size {
+            Some(s) => Some(Shown::Dir(s)),
+            None => self.nodes[parent].sizes_coming.then_some(Shown::Pending),
+        }
+    }
+
+    /// A root's size: its listed files and folders added up, still growing until every
+    /// folder's walk is done. `None` before it is listed, when it is listed only in part, or
+    /// when some folder's size will not come.
+    fn children_total(&self, id: NodeId) -> Option<Shown> {
+        let n = &self.nodes[id];
+        let listed = n.load == Load::Loaded || (n.load == Load::Loading && !n.children.is_empty());
+        if !listed || n.truncated.is_some() {
+            return None;
+        }
+        let mut total = DirSize { bytes: 0, files: 0, done: true };
+        for &c in &n.children {
+            let k = &self.nodes[c];
+            let (bytes, files, done) = match (k.is_dir, k.dir_size) {
+                (false, _) => (k.size, 1, true),
+                (true, Some(s)) => (s.bytes, s.files, s.done),
+                (true, None) => (0, 0, false),
+            };
+            total.bytes = total.bytes.saturating_add(bytes);
+            total.files += files;
+            total.done &= done;
+        }
+        (total.done || n.sizes_coming).then_some(Shown::Dir(total))
     }
 
     /// Re-fetch every loaded folder whose path is `path`.
@@ -663,7 +766,8 @@ fn draw_node(
     };
     painter.text(pos2(icon_x, cy), Align2::LEFT_CENTER, node_icon(n), FontId::proportional(16.0), color);
     let name_x = icon_x + 22.0;
-    let (date_w, size_w) = if wide { (118.0, 78.0) } else { (0.0, 0.0) };
+    // The size column is always there; the date only in a wide pane. The name gives way first.
+    let (date_w, size_w) = if wide { (118.0, 78.0) } else { (0.0, 78.0) };
     let right = rect.right() - 10.0;
     let name_right = right - date_w - size_w - 8.0;
     let name_rect = Rect::from_min_max(pos2(name_x, rect.top()), pos2(name_right.max(name_x), rect.bottom()));
@@ -676,21 +780,29 @@ fn draw_node(
         let s = Rect::from_center_size(pos2((name_x + name_w + 14.0).min(name_right - 8.0), cy), vec2(12.0, 12.0));
         egui::Spinner::new().size(12.0).color(pal.muted).paint_at(ui, s);
     }
-    if wide {
-        if !n.is_dir {
-            painter.text(
-                pos2(right - date_w - 8.0, cy),
-                Align2::RIGHT_CENTER,
-                fmt::size(n.size),
-                small.clone(),
-                pal.muted,
-            );
+    let size_right = if wide { right - date_w - 8.0 } else { right };
+    let size_rect = Rect::from_min_max(pos2(size_right - size_w, rect.top()), pos2(size_right, rect.bottom()));
+    let shown = model.shown_size(row.id);
+    match shown {
+        Some(Shown::File(bytes)) => {
+            painter.text(pos2(size_right, cy), Align2::RIGHT_CENTER, fmt::size(bytes), small.clone(), pal.muted);
         }
-        if row.depth > 0 {
-            painter.text(pos2(right, cy), Align2::RIGHT_CENTER, fmt::time(n.mtime_ns), small, pal.muted);
+        Some(Shown::Dir(s)) => {
+            painter.text(pos2(size_right, cy), Align2::RIGHT_CENTER, fmt::dir_size(&s), small.clone(), pal.muted);
         }
+        Some(Shown::Pending) => {
+            let s = Rect::from_center_size(pos2(size_right - 6.0, cy), vec2(10.0, 10.0));
+            egui::Spinner::new().size(10.0).color(pal.muted).paint_at(ui, s);
+        }
+        None => {}
     }
-    if cut {
+    if wide && row.depth > 0 {
+        painter.text(pos2(right, cy), Align2::RIGHT_CENTER, fmt::time(n.mtime_ns), small, pal.muted);
+    }
+    let over_size = resp.hover_pos().is_some_and(|p| size_rect.contains(p));
+    if let (true, Some(Shown::Dir(s))) = (over_size, shown) {
+        resp.clone().on_hover_text(format!("파일 {}개", fmt::count(s.files)));
+    } else if cut {
         resp.clone().on_hover_text(&n.name);
     }
     // Clicks: the chevron toggles, a row selects, a double-click opens.
@@ -983,6 +1095,113 @@ mod tests {
         m.refresh_rows();
         let n = |s: &str, d: u16| (s.to_string(), d);
         assert_eq!(names(&m), [n("공유 폴더", 0), n("A", 1), n("b", 1)]);
+    }
+
+    fn sz(bytes: u64, files: u64, done: bool) -> DirSize {
+        DirSize { bytes, files, done }
+    }
+
+    /// share/ {A/, b/, a.txt (10 B)}, listed with sizes to follow. Returns the request generation.
+    fn sized_share() -> (TreeModel, NodeId, u64) {
+        let mut m = share();
+        let root = m.roots()[0];
+        let r = m.toggle(root).unwrap();
+        m.apply_listing(r.node, r.generation, dir(vec![e("b", true), e("a.txt", false), e("A", true)]), true);
+        (m, root, r.generation)
+    }
+
+    #[test]
+    fn folder_sizes_fill_in() {
+        let (mut m, root, g) = sized_share();
+        let (a, b, file) = (child(&m, root, "A"), child(&m, root, "b"), child(&m, root, "a.txt"));
+        assert_eq!(m.shown_size(file), Some(Shown::File(10)));
+        assert_eq!(m.shown_size(a), Some(Shown::Pending), "coming, nothing known yet");
+        m.apply_size(root, g, "A", sz(4096, 3, false));
+        assert_eq!(m.shown_size(a), Some(Shown::Dir(sz(4096, 3, false))));
+        m.apply_size(root, g, "A", sz(9000, 7, true));
+        assert_eq!(m.node(a).dir_size, Some(sz(9000, 7, true)));
+        assert_eq!(m.shown_size(a), Some(Shown::Dir(sz(9000, 7, true))));
+        m.apply_size(root, g, "a.txt", sz(1, 1, true));
+        m.apply_size(root, g, "없는 폴더", sz(1, 1, true));
+        assert_eq!(m.shown_size(file), Some(Shown::File(10)), "files keep their own size");
+        assert_eq!(m.shown_size(b), Some(Shown::Pending));
+        // The walk of b broke off: what it had is not a size.
+        m.apply_size(root, g, "b", sz(5, 1, false));
+        m.sizes_end(root, g);
+        assert_eq!(m.shown_size(b), None);
+        assert_eq!(m.shown_size(a), Some(Shown::Dir(sz(9000, 7, true))));
+    }
+
+    #[test]
+    fn sizes_of_an_older_listing_are_ignored() {
+        let (mut m, root, g) = sized_share();
+        let a = child(&m, root, "A");
+        let again = m.refresh("").pop().unwrap();
+        m.apply_size(root, g, "A", sz(1, 1, true));
+        assert_eq!(m.node(a).dir_size, None, "the parent is being listed again");
+        m.apply_listing(root, again.generation, dir(vec![e("A", true)]), true);
+        m.apply_size(root, g, "A", sz(1, 1, true));
+        assert_eq!(m.node(a).dir_size, None);
+        m.apply_size(root, again.generation, "A", sz(2, 1, true));
+        assert_eq!(m.node(a).dir_size, Some(sz(2, 1, true)));
+        m.sizes_end(root, g);
+        assert_eq!(m.shown_size(a), Some(Shown::Dir(sz(2, 1, true))));
+    }
+
+    #[test]
+    fn a_refresh_keeps_the_finished_size_until_the_new_one_is_done() {
+        let (mut m, root, g) = sized_share();
+        let a = child(&m, root, "A");
+        m.apply_size(root, g, "A", sz(100, 2, true));
+        let again = m.refresh("").pop().unwrap();
+        assert_eq!(m.shown_size(a), Some(Shown::Dir(sz(100, 2, true))), "while listing again");
+        m.apply_listing(root, again.generation, dir(vec![e("A", true), e("b", true)]), true);
+        assert_eq!(m.shown_size(a), Some(Shown::Dir(sz(100, 2, true))));
+        m.apply_size(root, again.generation, "A", sz(5, 1, false));
+        assert_eq!(m.shown_size(a), Some(Shown::Dir(sz(100, 2, true))), "no jump back to a small number");
+        m.apply_size(root, again.generation, "A", sz(120, 3, true));
+        assert_eq!(m.shown_size(a), Some(Shown::Dir(sz(120, 3, true))));
+    }
+
+    #[test]
+    fn roots_add_up_their_children() {
+        let (mut m, root, g) = sized_share();
+        assert_eq!(m.shown_size(root), Some(Shown::Dir(sz(10, 1, false))), "the file so far");
+        m.apply_size(root, g, "A", sz(1000, 4, true));
+        m.apply_size(root, g, "b", sz(20, 2, false));
+        assert_eq!(m.shown_size(root), Some(Shown::Dir(sz(1030, 7, false))));
+        m.apply_size(root, g, "b", sz(500, 5, true));
+        assert_eq!(m.shown_size(root), Some(Shown::Dir(sz(1510, 10, true))), "every folder is done");
+        // Not listed yet, or listed only in part: no total.
+        let unlisted = share();
+        assert_eq!(unlisted.shown_size(unlisted.roots()[0]), None);
+        let mut part = share();
+        let r = part.toggle(part.roots()[0]).unwrap();
+        part.apply_listing(r.node, r.generation, Ok(Dir { entries: vec![e("a", false)], total: 9 }), false);
+        assert_eq!(part.shown_size(part.roots()[0]), None);
+        // Sizes that stopped coming leave the root without a total.
+        let (mut m, root, g) = sized_share();
+        m.apply_size(root, g, "A", sz(1000, 4, true));
+        m.sizes_end(root, g);
+        assert_eq!(m.shown_size(root), None);
+        // A listing of files only needs no sizes.
+        let mut files = share();
+        let r = files.toggle(files.roots()[0]).unwrap();
+        files.apply(r.node, r.generation, dir(vec![e("x", false), e("y", false)]));
+        assert_eq!(files.shown_size(files.roots()[0]), Some(Shown::Dir(sz(20, 2, true))));
+    }
+
+    #[test]
+    fn folders_only_trees_take_sizes_too() {
+        let (mut m, root, g) = sized_share();
+        m.folders_only = true;
+        m.refresh_rows();
+        m.apply_size(root, g, "A", sz(7, 1, true));
+        m.apply_size(root, g, "b", sz(3, 1, true));
+        let n = |s: &str, d: u16| (s.to_string(), d);
+        assert_eq!(names(&m), [n("공유 폴더", 0), n("A", 1), n("b", 1)]);
+        assert_eq!(m.shown_size(child(&m, root, "A")), Some(Shown::Dir(sz(7, 1, true))));
+        assert_eq!(m.shown_size(root), Some(Shown::Dir(sz(20, 3, true))), "hidden files still count");
     }
 
     #[test]

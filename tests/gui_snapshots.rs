@@ -16,7 +16,7 @@ use tailpipe::gui::devices_panel::{Peer, Update};
 use tailpipe::gui::queue::{ConflictAsk, Direction, JobSpec, JobState, JobView};
 use tailpipe::gui::settings::{Mode, SvcState};
 use tailpipe::gui::setup::{Prefill, Startup};
-use tailpipe::gui::source::{Dir, Entry, Source};
+use tailpipe::gui::source::{Dir, DirSize, Entry, Listed, SizeEvent, SizeFeed, Source};
 use tailpipe::gui::tree::{NodeIcon, PathStyle, RootSpec};
 use tailpipe::install::{Installed, Share};
 use tailpipe::session::Summary;
@@ -35,6 +35,55 @@ fn dir(entries: Vec<Entry>) -> anyhow::Result<Dir> {
     let total = entries.len() as u64;
     Ok(Dir { entries, total })
 }
+
+/// Folder sizes known at once, so the pictures never catch a walk half way.
+struct Sizes(std::collections::VecDeque<(String, DirSize)>);
+
+impl SizeFeed for Sizes {
+    fn next(&mut self) -> SizeEvent {
+        match self.0.pop_front() {
+            Some((name, size)) => SizeEvent::Size(name, size),
+            None => SizeEvent::End,
+        }
+    }
+}
+
+/// `listing` with the sizes of its folders from `table` (`(path, bytes, files)`; others are empty).
+fn sized(listing: anyhow::Result<Dir>, path: &str, sep: &str, table: &[(&str, u64, u64)]) -> anyhow::Result<Listed> {
+    let dir = listing?;
+    let sizes: std::collections::VecDeque<(String, DirSize)> = dir
+        .entries
+        .iter()
+        .filter(|e| e.is_dir)
+        .map(|e| {
+            let full = if path.is_empty() { e.name.clone() } else { format!("{path}{sep}{}", e.name) };
+            let (bytes, files) = table.iter().find(|t| t.0 == full).map_or((0, 0), |t| (t.1, t.2));
+            (e.name.clone(), DirSize { bytes, files, done: true })
+        })
+        .collect();
+    let sizes = (!sizes.is_empty()).then(|| Box::new(Sizes(sizes)) as Box<dyn SizeFeed>);
+    Ok(Listed { dir, sizes })
+}
+
+/// This PC's folder sizes.
+const DISK_SIZES: &[(&str, u64, u64)] = &[
+    (r"C:\Users\me\Desktop\backup", 30_229_014_745, 1_302),
+    (r"C:\Users\me\Desktop\backup\2025", 18_403_221_504, 1_284),
+    (r"C:\Users\me\Desktop\backup\2026", 11_825_745_031, 17),
+    (r"C:\Users\me\Desktop\backup\2026\사진", 12_127_367, 3),
+    (r"C:\Users\me\Desktop\backup\2026\영상", 8_589_934_592, 12),
+];
+
+/// The peer's folder sizes.
+const SHARE_SIZES: &[(&str, u64, u64)] = &[
+    ("backup", 48_131_672_146, 1_509),
+    ("backup/2025", 18_403_221_504, 1_284),
+    ("backup/2026", 29_728_402_432, 224),
+    ("backup/2026/사진", 734_003_200, 212),
+    ("backup/2026/사진/images", 734_003_200, 212),
+    ("backup/2026/영상 편집본", 25_769_803_776, 9),
+    ("공유 문서", 220_381_004, 57),
+];
 
 /// This PC.
 struct FakeDisk;
@@ -56,6 +105,9 @@ impl Source for FakeDisk {
     }
     fn label(&self) -> String {
         "내 PC".into()
+    }
+    fn list_sized(&self, path: &str) -> anyhow::Result<Listed> {
+        sized(self.list(path), path, "\\", DISK_SIZES)
     }
 }
 
@@ -80,6 +132,9 @@ impl Source for FakeShare {
     }
     fn label(&self) -> String {
         "HOME-NAS".into()
+    }
+    fn list_sized(&self, path: &str) -> anyhow::Result<Listed> {
+        sized(self.list(path), path, "/", SHARE_SIZES)
     }
 }
 
