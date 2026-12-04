@@ -374,6 +374,12 @@ pub enum Msg {
     Conflicts(Vec<ConflictInfo>),
     Resolve(Vec<u32>),
     ConflictPending,
+    /// `op::BENCH`, server -> client: time since the session was accepted and the bytes
+    /// received (upload) or written (download) so far on all data connections.
+    BenchReport {
+        elapsed_ms: u32,
+        bytes: u64,
+    },
 }
 
 impl Msg {
@@ -393,6 +399,7 @@ impl Msg {
             Msg::Conflicts(_) => "CONFLICTS",
             Msg::Resolve(_) => "RESOLVE",
             Msg::ConflictPending => "CONFLICT_PENDING",
+            Msg::BenchReport { .. } => "BENCH_REPORT",
         }
     }
 
@@ -487,6 +494,10 @@ impl Msg {
                 msg::RESOLVE
             }
             Msg::ConflictPending => msg::CONFLICT_PENDING,
+            Msg::BenchReport { elapsed_ms, bytes } => {
+                b.u32(*elapsed_ms).u64(*bytes);
+                msg::BENCH_REPORT
+            }
         };
         ensure!(b.0.len() <= MAX_CTRL_PAYLOAD, "control payload too large");
         Ok((t, flags, b.0))
@@ -602,6 +613,7 @@ impl Msg {
                 Msg::Resolve(v)
             }
             msg::CONFLICT_PENDING => Msg::ConflictPending,
+            msg::BENCH_REPORT => Msg::BenchReport { elapsed_ms: c.u32()?, bytes: c.u64()? },
             other => bail!("unknown control message type 0x{other:02x}"),
         };
         c.finish()?;
@@ -816,6 +828,15 @@ mod tests {
         huge[..4].copy_from_slice(&1000u32.to_le_bytes());
         assert!(Msg::decode(t, f, &huge).is_err());
         assert_eq!(Msg::Resolve(vec![1]).encode().unwrap().0, msg::RESOLVE);
+    }
+
+    #[test]
+    fn bench_report_roundtrip() {
+        roundtrip(Msg::BenchReport { elapsed_ms: 250, bytes: 7 << 20 });
+        roundtrip(Msg::BenchReport { elapsed_ms: u32::MAX, bytes: u64::MAX });
+        let (t, f, payload) = Msg::BenchReport { elapsed_ms: 1, bytes: 2 }.encode().unwrap();
+        assert_eq!((t, f, payload.len()), (msg::BENCH_REPORT, 0, 12));
+        assert!(Msg::decode(t, f, &payload[..11]).is_err());
     }
 
     #[test]
