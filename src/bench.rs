@@ -66,6 +66,30 @@ pub struct NetProfile {
     pub down: DirResult,
 }
 
+/// Why a peer refused a measurement. Kept typed (inside the `anyhow::Error`) so the window
+/// can say it in Korean; `Display` is the English text the CLI prints.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BenchError {
+    /// The peer has no free session slot (another transfer is running).
+    Busy,
+    /// The peer refused, e.g. nothing is shared; the server's message.
+    Denied(String),
+    /// The peer's Tailpipe is older than 0.4.0 and does not know `op::BENCH`; the server's message.
+    Unsupported(String),
+}
+
+impl std::fmt::Display for BenchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BenchError::Busy => write!(f, "the peer is busy with another transfer"),
+            BenchError::Denied(m) => write!(f, "{m}"),
+            BenchError::Unsupported(m) => write!(f, "the peer's Tailpipe cannot measure (0.4.0 or newer needed): {m}"),
+        }
+    }
+}
+
+impl std::error::Error for BenchError {}
+
 /// Time each run lasts on the client: 0.5 s warm-up + 1.5 s measured.
 pub const RUN_TIME: Duration = Duration::from_millis(2000);
 /// The warm-up that is not counted.
