@@ -13,6 +13,7 @@ use crate::config::{Config, MIN_POOL_SLABS};
 use crate::conflict::OnConflict;
 use crate::conns::{Dialer, RecvConns, SendConns};
 use crate::control::Control;
+use crate::dirsize::SizeEvent;
 use crate::manifest;
 use crate::net;
 use crate::pathutil;
@@ -448,6 +449,27 @@ pub fn list(cfg: &Config, host: &str, path: &str) -> Result<Listing> {
     }
     let total = total.unwrap_or(entries.len() as u64).max(entries.len() as u64);
     Ok(Listing { entries, total, server: ack.message })
+}
+
+/// The sizes of the folders in a listing, sent by the server after [`list_sized`] on the same
+/// connection (0.4.0 servers; older ones send none).
+pub struct SizeStream {
+    // Filled in with the connection and the listed folders' names (stub until implemented).
+    _private: (),
+}
+
+impl SizeStream {
+    /// The next event; [`SizeEvent::End`] once the server has sent everything (at once from
+    /// servers before 0.4.0) or the connection broke.
+    pub fn next_event(&mut self) -> SizeEvent {
+        SizeEvent::End
+    }
+}
+
+/// [`list`], asking the server to go on with the size of each listed folder
+/// (`client_flag::DIR_SIZES`).
+pub fn list_sized(cfg: &Config, host: &str, path: &str) -> Result<(Listing, SizeStream)> {
+    Ok((list(cfg, host, path)?, SizeStream { _private: () }))
 }
 
 #[cfg(test)]

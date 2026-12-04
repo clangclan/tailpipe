@@ -22,9 +22,27 @@ pub struct Dir {
     pub total: u64,
 }
 
+pub use crate::dirsize::{DirSize, SizeEvent};
+
+/// The sizes of a listing's folders, computed after the listing was delivered. `next` may
+/// block for a while (a walk slice, a network read); stop calling it to give up.
+pub trait SizeFeed: Send {
+    fn next(&mut self) -> SizeEvent;
+}
+
+/// A listing and, when the source can tell, the sizes of its folders to follow.
+pub struct Listed {
+    pub dir: Dir,
+    pub sizes: Option<Box<dyn SizeFeed>>,
+}
+
 pub trait Source: Send + Sync {
     fn list(&self, path: &str) -> Result<Dir>;
     fn label(&self) -> String;
+    /// [`Source::list`] plus the folder sizes; sources that cannot tell send none.
+    fn list_sized(&self, path: &str) -> Result<Listed> {
+        Ok(Listed { dir: self.list(path)?, sizes: None })
+    }
 }
 
 /// This PC. Paths are absolute Windows paths.

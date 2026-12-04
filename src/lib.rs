@@ -17,6 +17,7 @@ pub mod conflict;
 pub mod conns;
 pub mod control;
 pub mod devices;
+pub mod dirsize;
 #[cfg(windows)]
 pub mod elevate;
 pub mod fsio;
