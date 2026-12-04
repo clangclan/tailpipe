@@ -65,6 +65,9 @@ pub struct TransferConfig {
     /// Test hook: the sender aborts the session after this many blocks were acknowledged.
     #[serde(skip)]
     pub debug_abort_after_acks: Option<u64>,
+    /// Test hook: the sender's stall timeout in milliseconds instead of 60 s.
+    #[serde(skip)]
+    pub debug_stall_timeout_ms: Option<u64>,
     /// Test hook: give block zero a bad checksum for this many writes.
     #[cfg(test)]
     #[serde(skip)]
@@ -134,6 +137,7 @@ impl Default for TransferConfig {
             socket_buf_bytes: None,
             debug_drop_stream_after: None,
             debug_abort_after_acks: None,
+            debug_stall_timeout_ms: None,
             #[cfg(test)]
             bad_checksum_writes: 0,
         }

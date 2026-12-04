@@ -771,3 +771,130 @@ fn manual_mode_keeps_config_values() {
     let snap = stats.snapshot();
     assert_eq!((snap.streams, snap.slab, snap.zstd_level), (3, 2 << 20, 4));
 }
+
+/// A TCP proxy in front of `upstream`: bytes towards the server are paced to `rate` bytes per
+/// second per connection, everything else is forwarded as is. Its client-facing sockets have
+/// a small receive buffer, so the sender's kernel really waits for the pacing (and the
+/// sender's own send buffer holds the backlog, as on a slow link). Returns the proxy address.
+#[cfg(any(windows, target_os = "linux"))]
+fn throttling_proxy(upstream: std::net::SocketAddr, rate: u64) -> std::net::SocketAddr {
+    use std::io::Write;
+    use std::net::{Shutdown, TcpListener, TcpStream};
+    use std::time::Instant;
+
+    let sock = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+    sock.set_recv_buffer_size(16 << 10).unwrap();
+    sock.bind(&"127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap().into()).unwrap();
+    sock.listen(16).unwrap();
+    let listener: TcpListener = sock.into();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for down in listener.incoming() {
+            let Ok(down) = down else { return };
+            let _ = socket2::SockRef::from(&down).set_recv_buffer_size(16 << 10);
+            let Ok(up) = TcpStream::connect(upstream) else { continue };
+            let _ = (down.set_nodelay(true), up.set_nodelay(true));
+            let (mut d_rd, mut d_wr) = (down.try_clone().unwrap(), down);
+            let (mut u_rd, mut u_wr) = (up.try_clone().unwrap(), up);
+            // Towards the server: paced.
+            std::thread::spawn(move || {
+                let start = Instant::now();
+                let mut sent = 0u64;
+                let mut buf = vec![0u8; 4096];
+                loop {
+                    let due = Duration::from_secs_f64(sent as f64 / rate as f64);
+                    if let Some(wait) = due.checked_sub(start.elapsed()) {
+                        std::thread::sleep(wait);
+                    }
+                    match d_rd.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if u_wr.write_all(&buf[..n]).is_err() {
+                                break;
+                            }
+                            sent += n as u64;
+                        }
+                    }
+                }
+                let _ = u_wr.shutdown(Shutdown::Write);
+                let _ = d_rd.shutdown(Shutdown::Read);
+            });
+            // Towards the client: as fast as it comes.
+            std::thread::spawn(move || {
+                let _ = std::io::copy(&mut u_rd, &mut d_wr);
+                let _ = d_wr.shutdown(Shutdown::Write);
+            });
+        }
+    });
+    addr
+}
+
+/// The tail of a slow push: the last block sits in the socket buffers for longer than the
+/// stall timeout with no new application writes. The peer's acknowledgements still move, so
+/// it is not a stall and nothing may be resent.
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn slow_tail_is_not_a_stall() {
+    let dir = scratch("slow-tail");
+    let (src, root) = (dir.join("src"), dir.join("root"));
+    write(&src.join("random.bin"), &random(41, MIB));
+    let srv = TestServer::start(&root, |_| {});
+    let proxy = throttling_proxy(srv.addr, 128 << 10);
+    let mut cfg = srv.client_cfg();
+    cfg.port = proxy.port();
+    cfg.transfer.auto = false;
+    cfg.transfer.debug_stall_timeout_ms = Some(3000);
+    let stats = Arc::new(Stats::default());
+    let ab = Abort::new();
+    // A resend loop never finishes: give up after 25 s so the test fails instead of hanging.
+    let (done_tx, done_rx) = crossbeam_channel::bounded::<()>(1);
+    let watchdog = {
+        let ab = ab.clone();
+        std::thread::spawn(move || {
+            if done_rx.recv_timeout(Duration::from_secs(25)).is_err() {
+                ab.trigger("watchdog: the slow push did not finish in 25 s");
+            }
+        })
+    };
+    let opts = Options { stats: Some(stats.clone()), abort: Some(ab), streams: Some(1), slab_mib: Some(1), ..quiet() };
+    let r = client::push(&cfg, &slash(&src), "127.0.0.1", "", &opts);
+    let _ = done_tx.send(());
+    watchdog.join().unwrap();
+    let s = r.expect("slow push");
+    assert!(s.ok(), "{:?}", s.failures);
+    assert_same_file(&src.join("random.bin"), &root.join("random.bin"));
+    assert_eq!(Stats::get(&stats.retransmits), 0, "blocks were resent");
+    drop(srv);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The sender's last TCP sample is taken once everything is acknowledged, so the OS byte
+/// counter covers every byte the application wrote (no tail still in the socket buffers).
+#[cfg(windows)]
+#[test]
+fn final_tcp_sample_covers_all_written_bytes() {
+    let dir = scratch("final-sample");
+    let (src, root) = (dir.join("src"), dir.join("root"));
+    write(&src.join("random.bin"), &random(43, 12 * MIB));
+    let srv = TestServer::start(&root, |_| {});
+    let proxy = throttling_proxy(srv.addr, 8 << 20);
+    let mut cfg = srv.client_cfg();
+    cfg.port = proxy.port();
+    cfg.transfer.auto = false;
+    let stats = Arc::new(Stats::default());
+    let opts = Options { stats: Some(stats.clone()), streams: Some(2), slab_mib: Some(1), ..quiet() };
+    let s = client::push(&cfg, &slash(&src), "127.0.0.1", "", &opts).expect("push");
+    assert!(s.ok(), "{:?}", s.failures);
+    let snap = stats.snapshot();
+    assert!(snap.net_known, "no TCP counters reported");
+    // Slack: the end-of-stream headers written right before the last sample.
+    let slack = 4096;
+    assert!(
+        snap.tcp_out + slack >= snap.wire_bytes,
+        "tcp out {} < wire bytes {} (data still draining at the last sample)",
+        snap.tcp_out,
+        snap.wire_bytes
+    );
+    drop(srv);
+    let _ = std::fs::remove_dir_all(&dir);
+}

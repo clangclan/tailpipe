@@ -19,6 +19,9 @@ pub struct TcpInfo {
     pub bytes_in: u64,
     /// Payload bytes sent again (retransmissions).
     pub bytes_retrans: u64,
+    /// Payload bytes the peer acknowledged. Never goes down on one connection, and unlike
+    /// `bytes_out` it does not grow while retransmissions go to a dead peer.
+    pub bytes_acked: u64,
     /// Congestion window in bytes.
     pub cwnd: u32,
     pub mss: u32,
@@ -65,9 +68,17 @@ mod imp {
             bytes_out: out.BytesOut,
             bytes_in: out.BytesIn,
             bytes_retrans: out.BytesRetrans as u64,
+            bytes_acked: acked_v0(out.BytesOut, out.BytesRetrans, out.BytesInFlight),
             cwnd: out.Cwnd,
             mss: out.Mss,
         })
+    }
+
+    /// `TCP_INFO_v0` has no acknowledged-bytes counter: what was sent, minus what was sent
+    /// again, minus what is still unacknowledged. `BytesRetrans` is 32-bit; when it wraps the
+    /// result jumps up once by 2^32, which callers only use as "it moved".
+    pub(super) fn acked_v0(bytes_out: u64, retrans: u32, in_flight: u32) -> u64 {
+        bytes_out.saturating_sub(retrans as u64).saturating_sub(in_flight as u64)
     }
 }
 
@@ -157,6 +168,7 @@ mod imp {
             bytes_out: out,
             bytes_in: k.bytes_received,
             bytes_retrans: retrans,
+            bytes_acked: k.bytes_acked,
             cwnd: k.snd_cwnd.saturating_mul(k.snd_mss),
             mss: k.snd_mss,
         })
@@ -203,5 +215,17 @@ mod tests {
         assert!(ia.bytes_out >= N as u64, "writer bytes_out {}", ia.bytes_out);
         assert!(ib.bytes_in >= N as u64, "reader bytes_in {}", ib.bytes_in);
         assert!(ia.mss > 0, "mss {}", ia.mss);
+        // The reader consumed everything, so the writer's kernel has seen it acknowledged.
+        assert!(ia.bytes_acked >= N as u64, "writer bytes_acked {}", ia.bytes_acked);
+        assert!(ia.bytes_acked <= ia.bytes_out, "acked {} > out {}", ia.bytes_acked, ia.bytes_out);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn v0_acked_bytes() {
+        use super::imp::acked_v0;
+        assert_eq!(acked_v0(1000, 100, 200), 700);
+        assert_eq!(acked_v0(100, 80, 50), 0, "saturates");
+        assert_eq!(acked_v0(0, 0, 0), 0);
     }
 }

@@ -84,7 +84,11 @@ impl TcpTracker {
             return;
         }
         self.next = now + SAMPLE_EVERY;
-        let Some(i) = crate::tcpinfo::query(s) else { return };
+        let Some(mut i) = crate::tcpinfo::query(s) else { return };
+        if cfg!(windows) {
+            // `TCP_INFO_v0.BytesRetrans` is 32-bit.
+            i.bytes_retrans = extend_u32(self.last.bytes_retrans, i.bytes_retrans);
+        }
         self.last = i;
         let slot = &stats.net[idx as usize % MAX_STREAMS];
         slot.bytes_out.store(self.base.bytes_out + i.bytes_out, Relaxed);
@@ -109,6 +113,15 @@ impl TcpTracker {
         self.last = Default::default();
         self.next = Instant::now();
     }
+}
+
+/// The 64-bit value of a 32-bit counter that reads `raw` now and was `prev` (already
+/// extended) at the last sample: when `raw` is below `prev`'s low 32 bits, it wrapped.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn extend_u32(prev: u64, raw: u64) -> u64 {
+    let low = prev & 0xFFFF_FFFF;
+    let high = prev - low;
+    if raw < low { high + (1 << 32) + raw } else { high + raw }
 }
 
 /// A consistent-enough copy of a session's counters (each field read once).
@@ -356,5 +369,20 @@ mod tests {
         Stats::add(&s.raw_bytes, 100);
         Stats::add(&s.payload_bytes, 40);
         assert!((s.comp_ratio() - 60.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn retrans_counter_wraps_at_32_bits() {
+        const W: u64 = 1 << 32;
+        // Normal growth.
+        assert_eq!(extend_u32(0, 100), 100);
+        assert_eq!(extend_u32(100, 5000), 5000);
+        // The 32-bit counter wrapped: add 2^32.
+        assert_eq!(extend_u32(W - 10, 20), W + 20);
+        // Later samples stay in the upper range, and a second wrap adds again.
+        assert_eq!(extend_u32(W + 20, 500), W + 500);
+        assert_eq!(extend_u32(W + 0xFFFF_FF00, 3), 2 * W + 3);
+        // Unchanged.
+        assert_eq!(extend_u32(W + 20, 20), W + 20);
     }
 }

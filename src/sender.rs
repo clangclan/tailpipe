@@ -179,6 +179,13 @@ impl Shared<'_> {
         }
     }
 
+    /// Bytes the receiver's kernel acknowledged, summed over the registered data sockets, or
+    /// `None` when no socket reports it (an OS without TCP info).
+    fn peer_acked(&self) -> Option<u64> {
+        let socks = self.socks.lock().unwrap();
+        socks.iter().flatten().filter_map(crate::tcpinfo::query).map(|i| i.bytes_acked).reduce(|a, b| a + b)
+    }
+
     fn set_sock(&self, idx: u8, s: &TcpStream) {
         if let Ok(c) = s.try_clone() {
             self.socks.lock().unwrap()[idx as usize] = Some(c);
@@ -533,7 +540,11 @@ fn data_phase(ctrl: &Control, sh: &Shared, conns: &SendConns, units: Vec<Unit>) 
             spawn_in(s, ab, format!("zstd-{i}"), move || zstd_worker(sh, rx, tx, level, compressed));
         }
         if let Some(max) = p.adaptive_zstd {
-            let (cq, sq, stop) = (comp_rx.clone(), send_rx.clone(), adapt_stop_rx.clone());
+            // Computed once per session: what the slab pool lets each queue hold.
+            let cap = |queue| queue_capacity(queue, sh.pool.count(), p.streams as usize, readers, p.t.zstd_workers);
+            let cq = Watched { rx: comp_rx.clone(), cap: cap(COMP_QUEUE) };
+            let sq = Watched { rx: send_rx.clone(), cap: cap(SEND_QUEUE) };
+            let stop = adapt_stop_rx.clone();
             spawn_in(s, ab, "zstd-adapt".into(), move || adapt_zstd(sh, max, level, compressed, &cq, &sq, &stop));
         }
         for idx in 0..p.streams {
@@ -564,11 +575,34 @@ fn stalled(last_ack: Instant, last_bytes: Instant, now: Instant, limit: Duration
     now.saturating_duration_since(last_ack) > limit && now.saturating_duration_since(last_bytes) > limit
 }
 
+/// What the stall check watches besides ACKs: bytes the application handed to the data
+/// sockets, and bytes the peer's kernel acknowledged on them. The second keeps moving while
+/// the last blocks drain from the socket buffers with no new writes (auto-tune §6.4). Where
+/// the OS has no TCP info (`peer_acked` is `None`) only the written bytes count, as before:
+/// a block that drains for longer than the stall timeout is then resent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Progress {
+    wire: u64,
+    peer_acked: Option<u64>,
+}
+
+impl Progress {
+    fn now(sh: &Shared) -> Progress {
+        Progress { wire: Stats::get(&sh.stats.wire_bytes), peer_acked: sh.peer_acked() }
+    }
+
+    /// Any change counts, also a drop (a socket was replaced): that is activity, not a stall.
+    fn moved(self, prev: Progress) -> bool {
+        self != prev
+    }
+}
+
 /// Control-plane loop of the data phase: ACK/NACK bookkeeping and stall detection.
 fn coordinate(ctrl: &Control, sh: &Shared, win_rx: &Receiver<()>, retx: &Sender<u64>, readers: usize) -> Result<()> {
+    let limit = sh.p.t.debug_stall_timeout_ms.map_or(STALL_TIMEOUT, Duration::from_millis);
     let mut last_ack = Instant::now();
     let mut last_bytes = last_ack;
-    let mut wire = Stats::get(&sh.stats.wire_bytes);
+    let mut progress = Progress::now(sh);
     let mut acked = 0u64;
     loop {
         if sh.readers_done.load(Ordering::SeqCst) == readers && sh.inflight.lock().unwrap().is_empty() {
@@ -610,17 +644,17 @@ fn coordinate(ctrl: &Control, sh: &Shared, win_rx: &Receiver<()>, retx: &Sender<
             None => {}
         }
         let now = Instant::now();
-        let w = Stats::get(&sh.stats.wire_bytes);
-        if w != wire {
-            wire = w;
+        let p = Progress::now(sh);
+        if p.moved(progress) {
+            progress = p;
             last_bytes = now;
         }
-        if stalled(last_ack, last_bytes, now, STALL_TIMEOUT) {
+        if stalled(last_ack, last_bytes, now, limit) {
             let mut stale_streams = HashSet::new();
             let mut n = 0;
             for (seq, f) in sh.inflight.lock().unwrap().iter_mut() {
                 if let Fs::Sent(idx) = f.state
-                    && f.sent_at.elapsed() > STALL_TIMEOUT
+                    && f.sent_at.elapsed() > limit
                 {
                     f.state = Fs::Requeued;
                     let _ = retx.send(*seq);
@@ -630,8 +664,8 @@ fn coordinate(ctrl: &Control, sh: &Shared, win_rx: &Receiver<()>, retx: &Sender<
             }
             if n > 0 {
                 log::warn!(
-                    "no acknowledgement and no data written for {}s; resending {n} blocks and reconnecting streams {stale_streams:?}",
-                    STALL_TIMEOUT.as_secs()
+                    "no acknowledgement and no data written or delivered for {}s; resending {n} blocks and reconnecting streams {stale_streams:?}",
+                    limit.as_secs()
                 );
                 let socks = sh.socks.lock().unwrap();
                 for idx in stale_streams {
@@ -1033,6 +1067,32 @@ pub(crate) fn next_level(cur: u8, max: u8, send_fill: f64, comp_fill: f64, compr
     next.clamp(1, max)
 }
 
+/// How many blocks a queue of `queue` slots can really hold: every slab not held by a stream
+/// worker, a reader or a compression worker, but at most the channel bound and at least 1.
+/// With a small pool the channel bound is never reached, so dividing by it would keep the
+/// adaptive controller's 75% thresholds out of reach.
+pub(crate) fn queue_capacity(queue: usize, pool: usize, streams: usize, readers: usize, workers: usize) -> usize {
+    pool.saturating_sub(streams + readers + workers).min(queue).max(1)
+}
+
+/// The fill of a queue holding `len` blocks out of `cap` (0..=1; the channel can briefly
+/// hold more than the conservative capacity).
+pub(crate) fn queue_fill(len: usize, cap: usize) -> f64 {
+    (len as f64 / cap.max(1) as f64).min(1.0)
+}
+
+/// A queue the adaptive controller samples, with its effective capacity ([`queue_capacity`]).
+struct Watched {
+    rx: Receiver<Block>,
+    cap: usize,
+}
+
+impl Watched {
+    fn fill(&self) -> f64 {
+        queue_fill(self.rx.len(), self.cap)
+    }
+}
+
 /// The adaptive controller's sampling period and decision period.
 const ADAPT_SAMPLE: Duration = Duration::from_millis(100);
 const ADAPT_DECIDE: Duration = Duration::from_secs(2);
@@ -1044,8 +1104,8 @@ fn adapt_zstd(
     max: u8,
     level: &AtomicU8,
     compressed: &AtomicU64,
-    comp_q: &Receiver<Block>,
-    send_q: &Receiver<Block>,
+    comp_q: &Watched,
+    send_q: &Watched,
     stop: &Receiver<()>,
 ) -> Result<()> {
     let (mut send_sum, mut comp_sum, mut samples) = (0.0, 0.0, 0u32);
@@ -1059,8 +1119,8 @@ fn adapt_zstd(
         if sh.ab.is_set() {
             return Ok(());
         }
-        send_sum += send_q.len() as f64 / SEND_QUEUE as f64;
-        comp_sum += comp_q.len() as f64 / COMP_QUEUE as f64;
+        send_sum += send_q.fill();
+        comp_sum += comp_q.fill();
         samples += 1;
         if window_start.elapsed() < ADAPT_DECIDE {
             continue;
@@ -1188,6 +1248,9 @@ fn stream_worker(sh: &Shared, idx: u8, conns: &SendConns, rx: Receiver<Block>, r
     }
     let _ = sock.write_all(&BlockHeader::eos().encode());
     let _ = sock.shutdown(Shutdown::Write);
+    // The final sample. `rx` only closes after `coordinate` saw every block acknowledged
+    // (it returns, the readers then exit, then the compression workers), so the OS counters
+    // here already include every byte written above but the end-of-stream header.
     tracker.sample(&sock, st, idx, true);
     Ok(())
 }
@@ -1230,6 +1293,32 @@ mod tests {
     }
 
     #[test]
+    fn queue_capacity_is_what_the_pool_leaves() {
+        // Plenty of slabs: the channel bound.
+        assert_eq!(queue_capacity(16, 64, 4, 2, 4), 16);
+        // Pool 16, 6 streams, 2 readers, 7 workers: one slab is left for the queues.
+        assert_eq!(queue_capacity(16, 16, 6, 2, 7), 1);
+        assert_eq!(queue_capacity(16, 20, 6, 2, 7), 5);
+        // Never below one (and never a division by zero).
+        assert_eq!(queue_capacity(16, 8, 8, 2, 8), 1);
+        assert_eq!(queue_fill(3, 0), 1.0);
+    }
+
+    #[test]
+    fn full_effective_send_queue_raises_the_level() {
+        // With these parameters the 16-slot send queue can never be 75% full; filled to
+        // what the pool allows, it counts as full and the level goes up.
+        let cap = queue_capacity(SEND_QUEUE, 16, 6, 2, 7);
+        assert_eq!(queue_fill(cap, cap), 1.0);
+        assert_eq!(next_level(1, 9, queue_fill(cap, cap), 0.0, 5), 3);
+        // More blocks in the channel than the conservative capacity: still just full.
+        assert_eq!(queue_fill(10, cap), 1.0);
+        // Empty send queue, full effective compression queue: the level goes down.
+        let ccap = queue_capacity(COMP_QUEUE, 16, 6, 2, 7);
+        assert_eq!(next_level(6, 9, queue_fill(0, cap), queue_fill(ccap, ccap), 5), 3);
+    }
+
+    #[test]
     fn nack_before_the_write_is_recorded_resends_once_written() {
         // The receiver's NACK overtakes the stream worker's bookkeeping.
         let mut f = flight();
@@ -1262,5 +1351,22 @@ mod tests {
         assert!(stalled(t0, t0 + Duration::from_secs(30), now, limit));
         // Exactly at the limit is not yet a stall.
         assert!(!stalled(now - limit, now - limit, now, limit));
+    }
+
+    #[test]
+    fn draining_socket_buffers_are_progress() {
+        let p = |wire, peer_acked| Progress { wire, peer_acked };
+        // The tail of a slow transfer: nothing new written, the peer acknowledges more.
+        assert!(p(100, Some(60)).moved(p(100, Some(40))));
+        // Written bytes alone still count.
+        assert!(p(200, Some(40)).moved(p(100, Some(40))));
+        // Nothing moved: no progress (retransmissions to a dead peer do not count, since
+        // they do not move `bytes_acked`).
+        assert!(!p(100, Some(40)).moved(p(100, Some(40))));
+        // No TCP info: only written bytes, as before.
+        assert!(!p(100, None).moved(p(100, None)));
+        assert!(p(101, None).moved(p(100, None)));
+        // A replaced socket restarts its counter: activity, not a stall.
+        assert!(p(100, Some(0)).moved(p(100, Some(40))));
     }
 }
