@@ -11,7 +11,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::abort::{Abort, Slot};
@@ -480,7 +480,7 @@ fn control_session(inner: &Inner, mut s: TcpStream, ip: IpAddr, pre: &mut PreAut
     let mut guard = SlotGuard { inner, sid: None };
     let slab = hello.slab_size.clamp(MIN_SLAB, MAX_SLAB);
     let streams = hello.streams.clamp(1, 8);
-    let level = hello.zstd_level.clamp(1, inner.cfg.server.max_zstd_level.max(1));
+    let (level, adaptive_zstd) = session_zstd(&hello, push, inner.cfg.server.max_zstd_level);
     let sid: [u8; 16] = auth::random_bytes();
     let (inbox_tx, inbox_rx) = crossbeam_channel::unbounded();
     let ab = Abort::new();
@@ -528,11 +528,8 @@ fn control_session(inner: &Inner, mut s: TcpStream, ip: IpAddr, pre: &mut PreAut
         slab: slab as usize,
         streams,
         zstd_level: level as i32,
-        // A pull whose client asks for adaptive zstd: start at the requested (clamped) level
-        // and adapt within this server's own cap.
-        adaptive_zstd: (!push && hello.client_flags & client_flag::ADAPTIVE_ZSTD != 0)
-            .then(|| inner.cfg.server.max_zstd_level.max(1)),
-        t: inner.cfg.transfer.clone(),
+        adaptive_zstd,
+        t: session_transfer(&inner.cfg.transfer, slab as usize),
         ui: inner.ui,
         label: label.clone(),
         stats: Default::default(),
@@ -558,6 +555,34 @@ fn control_session(inner: &Inner, mut s: TcpStream, ip: IpAddr, pre: &mut PreAut
         }
         Err(e) => Err(e.context(format!("[{label}] session failed"))),
     }
+}
+
+/// The starting zstd level of a session and, for a pull whose client asks for adaptive zstd
+/// (`client_flag::ADAPTIVE_ZSTD`), the cap the server's sender adapts within: the requested
+/// level clamped to this server's `max_zstd_level`, which is also the cap.
+fn session_zstd(hello: &Hello, push: bool, max_zstd_level: u8) -> (u8, Option<u8>) {
+    let max = max_zstd_level.max(1);
+    let level = hello.zstd_level.clamp(1, max);
+    let adaptive = !push && hello.client_flags & client_flag::ADAPTIVE_ZSTD != 0;
+    (level, adaptive.then_some(max))
+}
+
+/// The pool memory a session may use whatever slab size its client chose: the configured
+/// counts at 4 MiB slabs (0.3.0's default), or `memory_budget_mib`, whichever is larger.
+const POOL_BASE_SLAB: usize = 4 << 20;
+
+/// This server's `[transfer]` for one session with `slab`-byte slabs. The pool counts are
+/// slab counts from the server's own config; a client's large automatic slab must not
+/// multiply that memory: cap each at `max(count x 4 MiB, memory budget) / slab`, at least 8.
+/// Slabs up to 4 MiB keep the configured counts.
+fn session_transfer(t: &crate::config::TransferConfig, slab: usize) -> crate::config::TransferConfig {
+    let mut t = t.clone();
+    let slab = slab.max(1);
+    let budget = (t.memory_budget_mib as usize).saturating_mul(1 << 20);
+    let cap = |count: usize| count.min((count.saturating_mul(POOL_BASE_SLAB).max(budget) / slab).max(8));
+    t.max_pool_slabs_tx = cap(t.max_pool_slabs_tx);
+    t.max_pool_slabs_rx = cap(t.max_pool_slabs_rx);
+    t
 }
 
 /// Registry target of a BENCH session: relative, so it never overlaps a real (absolute) one.
@@ -605,18 +630,17 @@ fn bench_session(inner: &Inner, mut s: TcpStream, ip: IpAddr, hello: &Hello, aut
     s.set_write_timeout(Some(DATA_WRITE_TIMEOUT))?;
     let start = Instant::now();
     let ctrl = Control::spawn(s, ab.clone(), Duration::from_secs(inner.cfg.transfer.heartbeat_timeout_s))?;
-    let bytes = AtomicU64::new(0);
-    let socks: Mutex<Vec<TcpStream>> = Mutex::new(Vec::new());
+    let st = BenchState::default();
     let ended = std::thread::scope(|sc| {
-        let (ab, bytes, socks) = (&ab, &bytes, &socks);
+        let (ab, st) = (&ab, &st);
         std::thread::Builder::new()
             .name("bench-accept".into())
-            .spawn_scoped(sc, move || bench_accept(sc, inbox_rx, streams, upload, ab, bytes, socks))
+            .spawn_scoped(sc, move || bench_accept(sc, inbox_rx, streams, upload, ab, st))
             .expect("spawn bench thread");
-        let ended = bench_reports(&ctrl, start, bytes);
+        let ended = bench_reports(&ctrl, start, st);
         // Stop every data connection now, also one whose registration a re-dial replaced.
         ab.trigger(format!("measurement ended: {ended}"));
-        for c in socks.lock().unwrap().iter() {
+        for c in st.socks.lock().unwrap().iter() {
             net::shutdown_now(c);
         }
         ended
@@ -629,14 +653,31 @@ fn bench_session(inner: &Inner, mut s: TcpStream, ip: IpAddr, hello: &Hello, aut
     log::info!(
         "[{ip} bench] {}, {streams} streams: {} in {secs:.1} s ({ended})",
         if upload { "upload" } else { "download" },
-        crate::telemetry::fmt_bytes(bytes.load(Ordering::SeqCst)),
+        crate::telemetry::fmt_bytes(st.bytes.load(Ordering::SeqCst)),
     );
     Ok(())
 }
 
+/// What a BENCH session's threads share.
+#[derive(Default)]
+struct BenchState {
+    /// Bytes read (upload) or written (download) on all data connections.
+    bytes: AtomicU64,
+    /// A handle of every bound data connection, to stop them all at the end.
+    socks: Mutex<Vec<TcpStream>>,
+    /// When the first data connection was bound: the reports' time base.
+    first_bind: OnceLock<Instant>,
+}
+
+/// A report's `elapsed_ms`: time since the first data connection was bound (0 before), so
+/// that the client dialling its streams one by one over a long RTT is not counted.
+fn bench_elapsed_ms(first_bind: Option<&Instant>, now: Instant) -> u32 {
+    first_bind.map_or(0, |t| u32::try_from(now.saturating_duration_since(*t).as_millis()).unwrap_or(u32::MAX))
+}
+
 /// Send a report every [`BENCH_REPORT_EVERY`] until the client finishes, the session fails or
-/// the time limit passes. Returns why it ended.
-fn bench_reports(ctrl: &Control, start: Instant, bytes: &AtomicU64) -> String {
+/// the time limit passes (counted from `start`, the HELLO_ACK). Returns why it ended.
+fn bench_reports(ctrl: &Control, start: Instant, st: &BenchState) -> String {
     let limit = start + crate::bench::SERVER_LIMIT;
     let mut next = start + BENCH_REPORT_EVERY;
     loop {
@@ -645,8 +686,8 @@ fn bench_reports(ctrl: &Control, start: Instant, bytes: &AtomicU64) -> String {
             return "time limit".into();
         }
         if now >= next {
-            let elapsed_ms = u32::try_from(start.elapsed().as_millis()).unwrap_or(u32::MAX);
-            let report = Msg::BenchReport { elapsed_ms, bytes: bytes.load(Ordering::SeqCst) };
+            let elapsed_ms = bench_elapsed_ms(st.first_bind.get(), now);
+            let report = Msg::BenchReport { elapsed_ms, bytes: st.bytes.load(Ordering::SeqCst) };
             if let Err(e) = ctrl.send(report) {
                 return format!("{e:#}");
             }
@@ -672,23 +713,34 @@ fn bench_accept<'s>(
     streams: u8,
     upload: bool,
     ab: &'s Abort,
-    bytes: &'s AtomicU64,
-    socks: &'s Mutex<Vec<TcpStream>>,
+    st: &'s BenchState,
 ) {
     let mut bound = vec![false; streams as usize];
     while let Ok(Some((idx, s))) = crate::abort::recv(&inbox, ab) {
         {
-            let mut v = socks.lock().unwrap();
-            if let Ok(c) = s.try_clone() {
-                v.push(c);
-            }
-            // The session may have ended between the receive and the push above.
-            if ab.is_set() || bound[idx as usize] {
-                net::shutdown_now(&s);
+            // Under the lock: the session's end triggers `ab` before it takes the lock to stop
+            // the kept handles, so a handle pushed here while `ab` is unset is stopped too.
+            let mut v = st.socks.lock().unwrap();
+            if ab.is_set() || bound.get(idx as usize).is_none_or(|b| *b) {
+                // A re-dial of a bound index (or a late one): close it now rather than
+                // keep a handle until the session ends.
+                drop(v);
+                net::reset(s);
                 continue;
+            }
+            match s.try_clone() {
+                Ok(c) => v.push(c),
+                Err(e) => {
+                    drop(v);
+                    ab.trigger(format!("data stream {idx}: {e}"));
+                    net::reset(s);
+                    continue;
+                }
             }
         }
         bound[idx as usize] = true;
+        let _ = st.first_bind.set(Instant::now());
+        let bytes = &st.bytes;
         let spawned = std::thread::Builder::new().name(format!("bench-data-{idx}")).spawn_scoped(sc, move || {
             if let Err(e) = bench_stream(s, upload, bytes)
                 && !ab.is_set()
@@ -1000,5 +1052,144 @@ mod tests {
         let (photos, upper) = (Path::new(r"C:\share\Photos"), Path::new(r"C:\share\photos\2024"));
         assert_eq!(collides(photos, true, upper, true), cfg!(windows));
         assert_eq!(collides(Path::new(r"C:\share\PHOTOS"), true, photos, false), cfg!(windows));
+    }
+
+    #[test]
+    fn big_client_slabs_do_not_multiply_the_server_pools() {
+        let t = crate::config::TransferConfig::default(); // 64 / 96 slabs, budget 256 MiB
+        let pools = |t: &crate::config::TransferConfig, slab_mib: usize| {
+            let s = session_transfer(t, slab_mib << 20);
+            s.validate().unwrap();
+            (s.max_pool_slabs_tx, s.max_pool_slabs_rx)
+        };
+        // Up to 4 MiB: 0.3.0 behaviour.
+        assert_eq!(pools(&t, 1), (64, 96));
+        assert_eq!(pools(&t, 4), (64, 96));
+        // Bigger slabs: max(count x 4 MiB, 256 MiB) / slab.
+        assert_eq!(pools(&t, 8), (32, 48));
+        assert_eq!(pools(&t, 16), (16, 24));
+        // A bigger budget allows more, never more than configured.
+        let big = crate::config::TransferConfig { memory_budget_mib: 1024, ..t.clone() };
+        assert_eq!(pools(&big, 16), (64, 64));
+        // Never below 8.
+        let small = crate::config::TransferConfig {
+            memory_budget_mib: 64,
+            max_pool_slabs_tx: 8,
+            max_pool_slabs_rx: 12,
+            ..t.clone()
+        };
+        assert_eq!(pools(&small, 16), (8, 8));
+        // Only the pools change.
+        let s = session_transfer(&t, 16 << 20);
+        assert_eq!(
+            format!("{:?}", crate::config::TransferConfig { max_pool_slabs_tx: 64, max_pool_slabs_rx: 96, ..s }),
+            format!("{t:?}")
+        );
+    }
+
+    #[test]
+    fn adaptive_pull_never_exceeds_the_server_cap() {
+        let hello = |level: u8, flags: u32| Hello {
+            proto_ver: PROTO_VER,
+            slab_size: 4 << 20,
+            streams: 4,
+            zstd_level: level,
+            client_flags: flags,
+            op: op::PULL,
+            namespace: String::new(),
+            path: String::new(),
+        };
+        let adaptive = client_flag::ADAPTIVE_ZSTD;
+        assert_eq!(session_zstd(&hello(9, adaptive), false, 3), (3, Some(3)));
+        assert_eq!(session_zstd(&hello(1, adaptive), false, 3), (1, Some(3)));
+        assert_eq!(session_zstd(&hello(6, 0), false, 3), (3, None), "an old client: fixed level");
+        assert_eq!(session_zstd(&hello(6, adaptive), true, 3), (3, None), "a push: the client adapts");
+        assert_eq!(session_zstd(&hello(0, adaptive), false, 0), (1, Some(1)));
+        // The sender's controller, always network-bound, stays within the cap.
+        let (mut level, cap) = session_zstd(&hello(1, adaptive), false, 3);
+        let cap = cap.unwrap();
+        for _ in 0..10 {
+            level = crate::sender::next_level(level, cap, 1.0, 0.0, 5);
+            assert!(level <= 3, "{level}");
+        }
+        assert_eq!(level, 3);
+    }
+
+    /// A connected loopback pair: (client side, server side).
+    fn pair() -> (TcpStream, TcpStream) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (s, _) = l.accept().unwrap();
+        (c, s)
+    }
+
+    #[test]
+    fn bench_accept_drops_a_redialled_stream_index_at_once() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let (ab, st) = (Abort::new(), BenchState::default());
+        let (mut first, first_srv) = pair();
+        tx.send((0u8, first_srv)).unwrap();
+        let mut dups = Vec::new();
+        for _ in 0..5 {
+            let (c, s) = pair();
+            tx.send((0u8, s)).unwrap();
+            dups.push(c);
+        }
+        drop(tx);
+        std::thread::scope(|sc| {
+            let (ab, st) = (&ab, &st);
+            sc.spawn(move || bench_accept(sc, rx, 2, true, ab, st));
+            // Every duplicate is closed by the server while the first stream still runs.
+            for mut d in dups {
+                d.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut b = [0u8; 1];
+                match d.read(&mut b) {
+                    Ok(0) => {}
+                    Err(e) if e.kind() != ErrorKind::WouldBlock && e.kind() != ErrorKind::TimedOut => {}
+                    r => panic!("a duplicate stays open: {r:?}"),
+                }
+            }
+            first.write_all(&[7u8; 1000]).unwrap();
+            drop(first);
+        });
+        assert_eq!(st.bytes.load(Ordering::SeqCst), 1000);
+        assert_eq!(st.socks.lock().unwrap().len(), 1, "only the bound stream is kept");
+        assert!(st.first_bind.get().is_some());
+    }
+
+    #[test]
+    fn bench_reports_count_from_the_first_data_bind() {
+        let (mut client, srv) = pair();
+        let ab = Abort::new();
+        let ctrl = Control::spawn(srv, ab.clone(), Duration::from_secs(10)).unwrap();
+        let st = BenchState::default();
+        let start = Instant::now();
+        let reports = std::thread::scope(|sc| {
+            let fb = &st.first_bind;
+            sc.spawn(move || {
+                // The client dials its streams for a while after HELLO_ACK.
+                std::thread::sleep(Duration::from_millis(400));
+                let _ = fb.set(Instant::now());
+            });
+            let reader = sc.spawn(move || {
+                let mut got = Vec::new();
+                while got.len() < 3 {
+                    if let Msg::BenchReport { elapsed_ms, .. } = crate::proto::read_msg(&mut client).unwrap() {
+                        got.push(elapsed_ms);
+                    }
+                }
+                write_msg(&mut client, &Msg::Finish(crate::proto::SessionTotals { files: 0, raw_bytes: 0, wire_bytes: 0 })).unwrap();
+                (got, client)
+            });
+            let ended = bench_reports(&ctrl, start, &st);
+            assert_eq!(ended, "finished by the client");
+            reader.join().unwrap()
+        });
+        let (got, _client) = reports;
+        // At 250 ms nothing is bound yet; at 500 and 750 ms the bind was about 400 ms in.
+        assert_eq!(got[0], 0, "{got:?}");
+        assert!((50..=250).contains(&got[1]), "{got:?}");
+        assert!((300..=500).contains(&got[2]), "{got:?}");
+        ctrl.close(Duration::from_millis(100));
     }
 }
