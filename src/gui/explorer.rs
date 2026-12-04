@@ -38,7 +38,7 @@ pub struct FileTable {
     sizes: HashMap<String, DirSize>,
     /// Folder sizes are still coming.
     sizes_coming: bool,
-    /// Sorted by size and a size changed since the last sort.
+    /// Sorted by size and a folder's size became final (or went) since the last sort.
     needs_sort: bool,
 }
 
@@ -96,7 +96,8 @@ impl FileTable {
         if size.done || !slot.done {
             *slot = size;
         }
-        self.needs_sort |= self.sort == SortKey::Size;
+        // Growing sizes move no rows; only a final one does (a few times per folder, not 4×/s).
+        self.needs_sort |= self.sort == SortKey::Size && size.done;
     }
 
     /// No more sizes will come for listing `generation`.
@@ -106,8 +107,9 @@ impl FileTable {
         }
         self.sizes_coming = false;
         // A walk that broke off: what it had counted is not the folder's size.
+        let before = self.sizes.len();
         self.sizes.retain(|_, s| s.done);
-        self.needs_sort |= self.sort == SortKey::Size;
+        self.needs_sort |= self.sort == SortKey::Size && self.sizes.len() != before;
     }
 
     /// What the size column shows for `row`.
@@ -122,10 +124,11 @@ impl FileTable {
         }
     }
 
-    /// Sort again if sizes changed while sorted by size (once per frame, not per size).
-    /// The shift-click anchor stays on its item.
-    pub fn sort_if_needed(&mut self) {
-        if !std::mem::take(&mut self.needs_sort) {
+    /// Sort again if sizes became final while sorted by size (once per frame, not per size),
+    /// unless `held`: the pointer is over the table or a button is down, where a row moving
+    /// under it would take the click. The selection and the shift-click anchor stay on their items.
+    pub fn sort_if_needed(&mut self, held: bool) {
+        if held || !std::mem::take(&mut self.needs_sort) {
             return;
         }
         let anchor = self.anchor.and_then(|a| self.entries.get(a)).map(|e| (e.name.clone(), e.is_dir));
@@ -404,7 +407,7 @@ impl App {
                 for q in r.folders.refresh(&path) {
                     self.pending.push((r.folders_key, q));
                 }
-                self.browse(&path);
+                self.open_table(&path, true);
             }
         }
     }
@@ -531,7 +534,7 @@ fn table_cols(r: Rect) -> (Rect, Rect, Rect, Rect) {
 /// retries come back as a [`Tool`].
 fn table_body(ui: &mut Ui, pal: &Palette, t: &mut FileTable, mods: Mods) -> Option<Tool> {
     let mut out = None;
-    t.sort_if_needed();
+    t.sort_if_needed(ui.rect_contains_pointer(ui.max_rect()) || ui.input(|i| i.pointer.any_down()));
     let small = FontId::proportional(12.5);
     let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
     let (_, c_name, c_size, c_time) = table_cols(head);
@@ -620,29 +623,14 @@ fn table_body(ui: &mut Ui, pal: &Palette, t: &mut FileTable, mods: Mods) -> Opti
                         p.text(c_glyph.center(), Align2::CENTER_CENTER, glyph, FontId::proportional(16.0), color);
                         let cut = paint::text(ui, c_name, &e.name, body.clone(), pal.text, Align2::LEFT_CENTER);
                         let shown = t.shown_size(i);
-                        match shown {
-                            Some(Shown::File(b)) => {
-                                paint::text(ui, c_size, &fmt::size(b), small.clone(), pal.muted, Align2::RIGHT_CENTER);
-                            }
-                            Some(Shown::Dir(s)) => {
-                                let text = fmt::dir_size(&s);
-                                paint::text(ui, c_size, &text, small.clone(), pal.muted, Align2::RIGHT_CENTER);
-                            }
-                            Some(Shown::Pending) => {
-                                let s = Rect::from_center_size(
-                                    pos2(c_size.right() - 6.0, c_size.center().y),
-                                    vec2(10.0, 10.0),
-                                );
-                                egui::Spinner::new().size(10.0).color(pal.muted).paint_at(ui, s);
-                            }
-                            None => {}
+                        if let Some(s) = shown {
+                            let painter = ui.painter_at(c_size.expand(1.0));
+                            tree::paint_size(ui, &painter, c_size.right(), c_size.center().y, s, pal);
                         }
                         paint::text(ui, c_time, &fmt::time(e.mtime_ns), small.clone(), pal.muted, Align2::RIGHT_CENTER);
                         let over_size = resp.hover_pos().is_some_and(|p| c_size.contains(p));
                         let resp = match shown {
-                            Some(Shown::Dir(s)) if over_size => {
-                                resp.on_hover_text(format!("파일 {}개", fmt::count(s.files)))
-                            }
+                            Some(Shown::Dir(s)) if over_size => resp.on_hover_text(fmt::dir_size_tip(&s)),
                             _ if cut => resp.on_hover_text(&e.name),
                             _ => resp,
                         };
@@ -777,7 +765,7 @@ mod tests {
         assert_eq!(names(&t), ["Z", "A", "b.txt", "a.txt"], "an unknown size counts as 0");
         t.click(row(&t, "A"), Mods::default());
         t.apply_size(1, "Z", sz(100, true));
-        t.sort_if_needed();
+        t.sort_if_needed(false);
         assert_eq!(names(&t), ["A", "Z", "b.txt", "a.txt"]);
         assert!(t.is_selected(0), "the selection follows the folder");
         t.click(2, Mods { shift: true, ..Mods::default() });
@@ -785,6 +773,30 @@ mod tests {
         assert_eq!(sel, ["A", "Z", "b.txt"], "the anchor followed it too");
         t.set_sort(SortKey::Size);
         assert_eq!(names(&t), ["Z", "A", "a.txt", "b.txt"]);
+    }
+
+    #[test]
+    fn sizes_reorder_the_table_only_when_final_and_never_under_the_pointer() {
+        let mut t = FileTable::new();
+        t.open("x", 1);
+        t.apply_listing(1, listing(), true);
+        t.set_sort(SortKey::Size);
+        t.set_sort(SortKey::Size);
+        assert_eq!(names(&t), ["Z", "A", "a.txt", "b.txt"], "largest first; no sizes yet");
+        t.click(row(&t, "Z"), Mods::default());
+        t.apply_size(1, "A", sz(500, false));
+        t.sort_if_needed(false);
+        assert_eq!(names(&t), ["Z", "A", "a.txt", "b.txt"], "a growing size moves no row");
+        t.apply_size(1, "A", sz(900, true));
+        t.sort_if_needed(true);
+        assert_eq!(names(&t), ["Z", "A", "a.txt", "b.txt"], "not while the pointer is over the table");
+        t.sort_if_needed(true);
+        assert_eq!(names(&t)[0], "Z");
+        t.sort_if_needed(false);
+        assert_eq!(names(&t), ["A", "Z", "a.txt", "b.txt"], "once the pointer has left");
+        assert!(t.is_selected(row(&t, "Z")) && !t.is_selected(row(&t, "A")), "the selection stays on its item");
+        t.sort_if_needed(false);
+        assert_eq!(names(&t)[0], "A");
     }
 
     #[test]

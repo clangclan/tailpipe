@@ -1,17 +1,34 @@
 //! Folder listings run on a few worker threads, so the window never waits on a disk or the network.
-//! The sizes of a listing's folders follow on separate threads, newest listing first, so a long
-//! walk never holds up a listing.
+//! The sizes of a listing's folders follow on separate threads, so a long walk never holds up a
+//! listing.
+//!
+//! One listing and one walk per folder: every tree that asks for the same folder of the same
+//! source while it is being walked shares it (a late one gets the totals so far at once). Disk
+//! walks take turns on a few threads in background I/O mode; a walk that mostly waits on the
+//! network gets a thread of its own. A walk stops once no tree shows it any more.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
 
 use super::source::{Dir, DirSize, SizeEvent, SizeFeed, Source};
 use super::tree::{LoadReq, NodeId};
+
+// TODO(merge): use `crate::dirsize::BackgroundGuard` (added by the dirsize fixes) and delete this
+// stand-in, which keeps the same signature and does nothing.
+mod background {
+    /// Background I/O priority for the current thread until dropped (stand-in: does nothing).
+    pub struct BackgroundGuard;
+    impl BackgroundGuard {
+        pub fn enter() -> BackgroundGuard {
+            BackgroundGuard
+        }
+    }
+}
+use background::BackgroundGuard;
 
 /// Which tree and node a result belongs to, and the request generation it answers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,86 +55,144 @@ pub struct Loaded {
     pub event: Event,
 }
 
+/// A folder to list (then walk) for walk `walk`.
 struct Job {
-    key: LoadKey,
-    seq: u64,
+    walk: u64,
     source: Arc<dyn Source>,
     path: String,
 }
 
-/// A listing's size feed waiting for (or between) its turns on a size thread.
+/// One listing of a folder and the walk of its folders, shared by every request that joined.
+struct Walk {
+    /// Which source (its address) and folder.
+    source: usize,
+    path: String,
+    /// The batch of requests it was started in.
+    batch: u64,
+    /// The requests it answers.
+    subs: Vec<LoadKey>,
+    /// The listing once delivered, for requests that join later.
+    listed: Option<Dir>,
+    /// The latest totals of each folder, in the order they first came.
+    sizes: Vec<(String, DirSize)>,
+}
+
+/// Who asked for what; one lock, so a request joining a walk never misses an event.
+#[derive(Default)]
+struct Book {
+    walks: HashMap<u64, Walk>,
+    /// The newest walk of each (source, folder).
+    newest: HashMap<(usize, String), u64>,
+    /// The newest request generation of each (tree, node) that still wants sizes.
+    latest: HashMap<(u32, NodeId), u64>,
+    next_walk: u64,
+}
+
+impl Book {
+    /// True while no newer request was made for the key's node and it was not stopped.
+    fn wants(latest: &HashMap<(u32, NodeId), u64>, key: LoadKey) -> bool {
+        latest.get(&(key.tree, key.node)).is_some_and(|&g| g == key.generation)
+    }
+
+    fn remove(&mut self, walk: u64) {
+        if let Some(w) = self.walks.remove(&walk) {
+            let k = (w.source, w.path);
+            if self.newest.get(&k) == Some(&walk) {
+                self.newest.remove(&k);
+            }
+        }
+    }
+
+    /// Send `event` to every request of `walk` that still wants it; false if the window is gone.
+    fn send(&mut self, walk: u64, tx: &Sender<Loaded>, event: &Event) -> bool {
+        let Book { walks, latest, .. } = self;
+        let Some(w) = walks.get_mut(&walk) else { return true };
+        w.subs.retain(|&k| Book::wants(latest, k));
+        w.subs.iter().all(|&key| tx.send(Loaded { key, event: event.clone() }).is_ok())
+    }
+}
+
+/// A walk's size feed waiting for (or between) its turns on a size thread.
 struct FeedJob {
-    key: LoadKey,
-    /// Request order: the highest goes first.
-    seq: u64,
+    walk: u64,
     feed: Box<dyn SizeFeed>,
 }
 
 #[derive(Default)]
 struct FeedQueue {
-    jobs: Vec<FeedJob>,
+    jobs: VecDeque<FeedJob>,
     closed: bool,
 }
 
 /// State shared by the loader and its threads.
 struct Shared {
+    book: Mutex<Book>,
     feeds: Mutex<FeedQueue>,
     ready: Condvar,
-    /// The newest request generation of each (tree, node); older feeds stop.
-    latest: Mutex<HashMap<(u32, NodeId), u64>>,
     /// Listings queued or running plus feeds not yet ended.
     active: AtomicUsize,
 }
 
 impl Shared {
-    /// True while no newer request was made for the key's node.
-    fn current(&self, key: LoadKey) -> bool {
-        self.latest.lock().unwrap().get(&(key.tree, key.node)).is_some_and(|&g| g == key.generation)
+    fn book(&self) -> MutexGuard<'_, Book> {
+        self.book.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn push(&self, job: FeedJob) {
-        if let Some(job) = self.requeue(job) {
-            // The loader is gone.
-            let _ = catch_unwind(AssertUnwindSafe(move || drop(job)));
-            self.active.fetch_sub(1, Ordering::SeqCst);
-        }
+    fn closed(&self) -> bool {
+        self.feeds.lock().unwrap().closed
     }
 
-    /// Put `job` back in line; hands it back if the loader is gone.
-    fn requeue(&self, job: FeedJob) -> Option<FeedJob> {
+    /// Put `job` in line: a new walk first (once), a walk between turns last. Hands it back if
+    /// the loader is gone.
+    fn queue(&self, job: FeedJob, new: bool) -> Option<FeedJob> {
         let mut q = self.feeds.lock().unwrap();
         if q.closed {
             return Some(job);
         }
-        q.jobs.push(job);
+        if new {
+            q.jobs.push_front(job);
+        } else {
+            q.jobs.push_back(job);
+        }
         drop(q);
         self.ready.notify_one();
         None
     }
 
-    /// The newest waiting feed; `None` once the loader is gone.
+    /// The next walk in line; `None` once the loader is gone.
     fn pop(&self) -> Option<FeedJob> {
         let mut q = self.feeds.lock().unwrap();
         loop {
             if q.closed {
                 return None;
             }
-            if let Some(i) = (0..q.jobs.len()).max_by_key(|&i| q.jobs[i].seq) {
-                return Some(q.jobs.swap_remove(i));
+            if let Some(job) = q.jobs.pop_front() {
+                return Some(job);
             }
             q = self.ready.wait(q).unwrap();
         }
     }
+
+    /// A feed is over: drop it (it may panic again while dropped) and count it out.
+    fn finish(&self, feed: Box<dyn SizeFeed>) {
+        let _ = catch_unwind(AssertUnwindSafe(move || drop(feed)));
+        self.active.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
-/// How many threads walk folder sizes per loader.
+/// How many threads walk this PC's folders per loader.
 const SIZE_THREADS: usize = 2;
+
+type Wake = Arc<dyn Fn() + Send + Sync>;
 
 pub struct Loader {
     jobs: Sender<Job>,
     done: Receiver<Loaded>,
+    /// For the totals sent at once to a request that joins a walk.
+    done_tx: Sender<Loaded>,
+    wake: Wake,
     shared: Arc<Shared>,
-    next_seq: u64,
+    batch: u64,
 }
 
 impl Loader {
@@ -126,11 +201,11 @@ impl Loader {
     pub fn new(workers: usize, wake: impl Fn() + Send + Sync + 'static) -> Self {
         let (jobs, job_rx) = unbounded::<Job>();
         let (done_tx, done) = unbounded::<Loaded>();
-        let wake = Arc::new(wake);
+        let wake: Wake = Arc::new(wake);
         let shared = Arc::new(Shared {
+            book: Mutex::new(Book::default()),
             feeds: Mutex::new(FeedQueue::default()),
             ready: Condvar::new(),
-            latest: Mutex::new(HashMap::new()),
             active: AtomicUsize::new(0),
         });
         for i in 0..workers.max(1) {
@@ -139,24 +214,9 @@ impl Loader {
                 .name(format!("list-{i}"))
                 .spawn(move || {
                     for job in rx {
-                        let (result, feed) = match catch_unwind(AssertUnwindSafe(|| job.source.list_sized(&job.path))) {
-                            Ok(Ok(l)) => (Ok(l.dir), l.sizes),
-                            Ok(Err(e)) => (Err(super::fmt::error(&e)), None),
-                            Err(_) => (Err("목록을 읽다가 내부 오류가 났습니다".to_string()), None),
-                        };
-                        let feed = feed.filter(|_| shared.current(job.key));
-                        let sized = feed.is_some();
-                        let sent = tx.send(Loaded { key: job.key, event: Event::Listed { result, sized } });
-                        if let Some(feed) = feed {
-                            // Counted before the listing is let go, so the loader never looks idle between.
-                            shared.active.fetch_add(1, Ordering::SeqCst);
-                            shared.push(FeedJob { key: job.key, seq: job.seq, feed });
-                        }
-                        shared.active.fetch_sub(1, Ordering::SeqCst);
-                        if sent.is_err() {
+                        if !list(&shared, &tx, &wake, job) {
                             return;
                         }
-                        wake();
                     }
                 })
                 .expect("spawn a listing thread");
@@ -168,18 +228,67 @@ impl Loader {
                 .spawn(move || size_thread(&shared, &tx, &*wake))
                 .expect("spawn a size thread");
         }
-        Loader { jobs, done, shared, next_seq: 0 }
+        Loader { jobs, done, done_tx, wake, shared, batch: 0 }
     }
 
-    /// Queue a listing of `req.path` from `source` for tree `tree`. Sizes still coming for an
-    /// older request of the same node stop.
+    /// Start a new batch of requests (one frame's worth): a fresh request shares only walks
+    /// started in the same batch.
+    pub fn begin_batch(&mut self) {
+        self.batch += 1;
+    }
+
+    /// Queue a listing of `req.path` from `source` for tree `tree`. An older request of the same
+    /// node no longer gets sizes. While the same folder of `source` is being walked, the request
+    /// joins that walk (unless `req.fresh` and it started in an earlier batch).
     pub fn request(&mut self, tree: u32, source: Arc<dyn Source>, req: LoadReq) {
         let key = LoadKey { tree, node: req.node, generation: req.generation };
-        self.next_seq += 1;
-        self.shared.latest.lock().unwrap().insert((tree, req.node), req.generation);
+        let id = Arc::as_ptr(&source) as *const () as usize;
+        let mut book = self.shared.book();
+        book.latest.insert((tree, req.node), req.generation);
+        let found = book.newest.get(&(id, req.path.clone())).copied();
+        if let Some(walk) = found
+            && let Some(w) = book.walks.get_mut(&walk)
+            && (!req.fresh || w.batch == self.batch)
+        {
+            w.subs.push(key);
+            if let Some(dir) = &w.listed {
+                // Listed already: the listing and the totals so far, at once.
+                let mut events = vec![Event::Listed { result: Ok(dir.clone()), sized: true }];
+                events.extend(w.sizes.iter().map(|(name, size)| Event::Size { name: name.clone(), size: *size }));
+                for event in events {
+                    let _ = self.done_tx.send(Loaded { key, event });
+                }
+                drop(book);
+                (self.wake)();
+            }
+            return;
+        }
+        let walk = book.next_walk;
+        book.next_walk += 1;
+        let w = Walk {
+            source: id,
+            path: req.path.clone(),
+            batch: self.batch,
+            subs: vec![key],
+            listed: None,
+            sizes: Vec::new(),
+        };
+        book.walks.insert(walk, w);
+        book.newest.insert((id, req.path.clone()), walk);
+        drop(book);
         self.shared.active.fetch_add(1, Ordering::SeqCst);
-        if self.jobs.send(Job { key, seq: self.next_seq, source, path: req.path }).is_err() {
+        if self.jobs.send(Job { walk, source, path: req.path }).is_err() {
             self.shared.active.fetch_sub(1, Ordering::SeqCst);
+            self.shared.book().remove(walk);
+        }
+    }
+
+    /// The node's request `generation` no longer wants sizes (it was collapsed); its walk stops
+    /// unless another request shares it. Its listing still arrives, without sizes.
+    pub fn stop(&mut self, tree: u32, node: NodeId, generation: u64) {
+        let mut book = self.shared.book();
+        if book.latest.get(&(tree, node)) == Some(&generation) {
+            book.latest.remove(&(tree, node));
         }
     }
 
@@ -208,49 +317,152 @@ impl Drop for Loader {
     }
 }
 
-/// Run feeds one step at a time, always the newest listing's first, until the loader is dropped.
-/// A feed goes back in line after each step, so a long walk only ever holds a thread for one step.
-fn size_thread(shared: &Shared, tx: &Sender<Loaded>, wake: &(dyn Fn() + Send + Sync)) {
-    let finish = |job: FeedJob| {
-        // A feed that panicked may panic again while it is dropped.
-        let _ = catch_unwind(AssertUnwindSafe(move || drop(job)));
-        shared.active.fetch_sub(1, Ordering::SeqCst);
+/// List one folder for every request of its walk, then start the walk if any of them wants
+/// sizes. False once the window is gone.
+fn list(shared: &Arc<Shared>, tx: &Sender<Loaded>, wake: &Wake, job: Job) -> bool {
+    let (result, feed) = match catch_unwind(AssertUnwindSafe(|| job.source.list_sized(&job.path))) {
+        Ok(Ok(l)) => (Ok(l.dir), l.sizes),
+        Ok(Err(e)) => (Err(super::fmt::error(&e)), None),
+        Err(_) => (Err("목록을 읽다가 내부 오류가 났습니다".to_string()), None),
     };
-    while let Some(mut job) = shared.pop() {
-        if !shared.current(job.key) {
-            finish(job);
-            continue;
+    let mut book = shared.book();
+    let Book { walks, latest, .. } = &mut *book;
+    let subs = walks.get(&job.walk).map(|w| w.subs.clone()).unwrap_or_default();
+    let sized = feed.is_some() && subs.iter().any(|&k| Book::wants(latest, k));
+    let mut sent = true;
+    for &key in &subs {
+        let event = Event::Listed { result: result.clone(), sized: sized && Book::wants(latest, key) };
+        sent &= tx.send(Loaded { key, event }).is_ok();
+    }
+    let feed = match (feed, result) {
+        (Some(feed), Ok(dir)) if sized && sent => {
+            let w = walks.get_mut(&job.walk).expect("checked above");
+            w.listed = Some(dir);
+            w.subs.retain(|&k| Book::wants(latest, k));
+            // Counted before the listing is let go, so the loader never looks idle between.
+            shared.active.fetch_add(1, Ordering::SeqCst);
+            Some(feed)
         }
-        let ev = catch_unwind(AssertUnwindSafe(|| job.feed.next())).unwrap_or_else(|_| {
-            log::warn!("folder size feed panicked (tree {}, node {})", job.key.tree, job.key.node);
-            SizeEvent::End
-        });
-        let waiting = ev == SizeEvent::Waiting;
-        let out = match ev {
-            SizeEvent::Size(name, size) => Some(Event::Size { name, size }),
-            SizeEvent::Waiting => None,
-            SizeEvent::End => Some(Event::SizesEnd),
-        };
-        let end = out == Some(Event::SizesEnd);
-        if let Some(event) = out
-            && shared.current(job.key)
-        {
-            if tx.send(Loaded { key: job.key, event }).is_err() {
-                finish(job);
-                return;
+        (feed, _) => {
+            book.remove(job.walk);
+            drop(book);
+            if let Some(f) = feed {
+                let _ = catch_unwind(AssertUnwindSafe(move || drop(f)));
             }
-            wake();
+            None
         }
-        if end {
-            finish(job);
-            continue;
+    };
+    if let Some(feed) = feed {
+        start_walk(shared, tx, wake, FeedJob { walk: job.walk, feed });
+    }
+    shared.active.fetch_sub(1, Ordering::SeqCst);
+    if sent {
+        wake();
+    }
+    sent
+}
+
+/// Give a new walk its first turn: a network one on a thread of its own, a disk one first in line.
+fn start_walk(shared: &Arc<Shared>, tx: &Sender<Loaded>, wake: &Wake, job: FeedJob) {
+    let job = if job.feed.waits_on_network() {
+        let slot = Arc::new(Mutex::new(Some(job)));
+        let (shared2, tx, wake, slot2) = (shared.clone(), tx.clone(), wake.clone(), slot.clone());
+        let spawned = std::thread::Builder::new().name("sizes-net".into()).spawn(move || {
+            let Some(mut job) = slot2.lock().unwrap().take() else { return };
+            let _background = BackgroundGuard::enter();
+            while !shared2.closed() {
+                if let Turn::Over = turn(&shared2, &tx, &*wake, job.walk, &mut job.feed) {
+                    break;
+                }
+            }
+            shared2.finish(job.feed);
+        });
+        if spawned.is_ok() {
+            return;
         }
-        if waiting {
-            // The other side is busy: let other feeds have the thread meanwhile.
-            std::thread::sleep(Duration::from_millis(10));
+        // No thread to be had: take turns with the disk walks.
+        let Some(job) = slot.lock().unwrap().take() else { return };
+        job
+    } else {
+        job
+    };
+    if let Some(job) = shared.queue(job, true) {
+        shared.finish(job.feed);
+    }
+}
+
+enum Turn {
+    /// More to come; `waiting` when the feed had nothing new (the other side is busy).
+    Again {
+        waiting: bool,
+    },
+    Over,
+}
+
+/// One step of walk `walk`: its next event goes to every request that still wants it.
+fn turn(
+    shared: &Shared,
+    tx: &Sender<Loaded>,
+    wake: &(dyn Fn() + Send + Sync),
+    walk: u64,
+    feed: &mut Box<dyn SizeFeed>,
+) -> Turn {
+    {
+        let mut book = shared.book();
+        let Book { walks, latest, .. } = &mut *book;
+        let Some(w) = walks.get_mut(&walk) else { return Turn::Over };
+        w.subs.retain(|&k| Book::wants(latest, k));
+        if w.subs.is_empty() {
+            // Nobody shows it any more (collapsed, refreshed, another peer).
+            book.remove(walk);
+            return Turn::Over;
         }
-        if let Some(job) = shared.requeue(job) {
-            finish(job);
+    }
+    let ev = catch_unwind(AssertUnwindSafe(|| feed.next())).unwrap_or_else(|_| {
+        log::warn!("folder size feed panicked (walk {walk})");
+        SizeEvent::End
+    });
+    let mut book = shared.book();
+    let Some(w) = book.walks.get_mut(&walk) else { return Turn::Over };
+    let event = match ev {
+        SizeEvent::Size(name, size) => {
+            match w.sizes.iter_mut().find(|(n, _)| *n == name) {
+                Some(slot) => slot.1 = size,
+                None => w.sizes.push((name.clone(), size)),
+            }
+            Event::Size { name, size }
+        }
+        SizeEvent::Waiting => return Turn::Again { waiting: true },
+        SizeEvent::End => Event::SizesEnd,
+    };
+    let end = event == Event::SizesEnd;
+    let sent = book.send(walk, tx, &event);
+    if end || !sent {
+        book.remove(walk);
+    }
+    drop(book);
+    if sent {
+        wake();
+    }
+    if end || !sent { Turn::Over } else { Turn::Again { waiting: false } }
+}
+
+/// Run disk walks a step at a time, in turn, until the loader is dropped. A walk goes back in
+/// line after each step, so a long walk only ever holds a thread for one step.
+fn size_thread(shared: &Shared, tx: &Sender<Loaded>, wake: &(dyn Fn() + Send + Sync)) {
+    let _background = BackgroundGuard::enter();
+    while let Some(mut job) = shared.pop() {
+        match turn(shared, tx, wake, job.walk, &mut job.feed) {
+            Turn::Again { waiting } => {
+                if waiting {
+                    // Let the other walks have the thread meanwhile.
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                if let Some(job) = shared.queue(job, false) {
+                    shared.finish(job.feed);
+                }
+            }
+            Turn::Over => shared.finish(job.feed),
         }
     }
 }
@@ -259,22 +471,34 @@ fn size_thread(shared: &Shared, tx: &Sender<Loaded>, wake: &(dyn Fn() + Send + S
 mod tests {
     use super::*;
     use crate::gui::source::{Entry, Listed};
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     /// A feed that reports `name` growing forever, `delay` per step, and counts its drops.
+    /// A network one also counts how many of its kind wait at the same time (now, most).
     struct Endless {
         delay: Duration,
         bytes: u64,
         dropped: Arc<AtomicUsize>,
+        network: Option<(Arc<AtomicUsize>, Arc<AtomicUsize>)>,
     }
     impl SizeFeed for Endless {
         fn next(&mut self) -> SizeEvent {
+            if let Some((now, most)) = &self.network {
+                let n = now.fetch_add(1, Ordering::SeqCst) + 1;
+                most.fetch_max(n, Ordering::SeqCst);
+            }
             std::thread::sleep(self.delay);
+            if let Some((now, _)) = &self.network {
+                now.fetch_sub(1, Ordering::SeqCst);
+            }
             self.bytes += 1;
             SizeEvent::Size(
                 "endless-child".into(),
                 DirSize { bytes: self.bytes, files: 1, done: false, partial: false },
             )
+        }
+        fn waits_on_network(&self) -> bool {
+            self.network.is_some()
         }
     }
     impl Drop for Endless {
@@ -283,10 +507,11 @@ mod tests {
         }
     }
 
-    /// Sizes known at once: `(name, bytes)` each, then the end.
-    struct Quick(Vec<(String, u64)>);
+    /// Sizes known at once (or after `delay` each): `(name, bytes)` each, then the end.
+    struct Quick(Vec<(String, u64)>, Duration);
     impl SizeFeed for Quick {
         fn next(&mut self) -> SizeEvent {
+            std::thread::sleep(self.1);
             if self.0.is_empty() {
                 return SizeEvent::End;
             }
@@ -302,9 +527,20 @@ mod tests {
         }
     }
 
+    /// Paths: `endless…` walk forever (a disk), `net…` forever on the network, `slow-endless`
+    /// lists slowly then walks forever, `sized` and `slow-sized` end after two sizes.
     #[derive(Default)]
     struct Fake {
         dropped: Arc<AtomicUsize>,
+        /// How often each path was listed with sizes.
+        lists: Mutex<HashMap<String, usize>>,
+        net_now: Arc<AtomicUsize>,
+        net_most: Arc<AtomicUsize>,
+    }
+    impl Fake {
+        fn lists(&self, path: &str) -> usize {
+            self.lists.lock().unwrap().get(path).copied().unwrap_or(0)
+        }
     }
     impl Source for Fake {
         fn list(&self, path: &str) -> anyhow::Result<Dir> {
@@ -315,24 +551,34 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(300));
                     Ok(Dir { entries: Vec::new(), total: 0 })
                 }
-                _ => Ok(Dir {
-                    entries: vec![Entry { name: format!("{path}-child"), is_dir: true, size: 0, mtime_ns: 0 }],
-                    total: 1,
-                }),
+                _ => {
+                    if path == "slow-endless" {
+                        std::thread::sleep(Duration::from_millis(200));
+                    }
+                    Ok(Dir {
+                        entries: vec![Entry { name: format!("{path}-child"), is_dir: true, size: 0, mtime_ns: 0 }],
+                        total: 1,
+                    })
+                }
             }
         }
         fn label(&self) -> String {
             "fake".into()
         }
         fn list_sized(&self, path: &str) -> anyhow::Result<Listed> {
+            *self.lists.lock().unwrap().entry(path.to_string()).or_default() += 1;
             let dir = self.list(path)?;
+            let endless = |delay, network| {
+                Some(Box::new(Endless { delay, bytes: 0, dropped: self.dropped.clone(), network }) as Box<dyn SizeFeed>)
+            };
+            let two = || vec![("sized-child".to_string(), 7), ("other".to_string(), 9)];
             let sizes: Option<Box<dyn SizeFeed>> = match path {
-                "sized" => Some(Box::new(Quick(vec![("sized-child".into(), 7), ("other".into(), 9)]))),
-                "endless" => Some(Box::new(Endless {
-                    delay: Duration::from_millis(40),
-                    bytes: 0,
-                    dropped: self.dropped.clone(),
-                })),
+                "sized" => Some(Box::new(Quick(two(), Duration::ZERO))),
+                "slow-sized" => Some(Box::new(Quick(two(), Duration::from_millis(30)))),
+                p if p.starts_with("endless") || p == "slow-endless" => endless(Duration::from_millis(40), None),
+                p if p.starts_with("net") => {
+                    endless(Duration::from_millis(150), Some((self.net_now.clone(), self.net_most.clone())))
+                }
                 "explode" => Some(Box::new(Explodes)),
                 _ => None,
             };
@@ -341,7 +587,20 @@ mod tests {
     }
 
     fn req(node: NodeId, generation: u64, path: &str) -> LoadReq {
-        LoadReq { node, generation, path: path.into() }
+        LoadReq { node, generation, path: path.into(), fresh: false }
+    }
+
+    fn fresh(node: NodeId, generation: u64, path: &str) -> LoadReq {
+        LoadReq { fresh: true, ..req(node, generation, path) }
+    }
+
+    /// The events of `tree`'s node `node`, in order.
+    fn of(got: &[Loaded], tree: u32, node: NodeId) -> Vec<Event> {
+        got.iter().filter(|l| l.key.tree == tree && l.key.node == node).map(|l| l.event.clone()).collect()
+    }
+
+    fn sizes_of(got: &[Loaded], tree: u32, node: NodeId) -> usize {
+        of(got, tree, node).iter().filter(|e| matches!(e, Event::Size { .. })).count()
     }
 
     fn wait_for(loader: &Loader, n: usize) -> Vec<Loaded> {
@@ -430,7 +689,7 @@ mod tests {
         let src: Arc<dyn Source> = fake.clone();
         // Enough endless walks to keep every size thread busy.
         for node in 0..3 {
-            loader.request(1, src.clone(), req(node, 1, "endless"));
+            loader.request(1, src.clone(), req(node, 1, &format!("endless-{node}")));
         }
         let got = wait_until(&loader, |g| g.iter().filter(|l| matches!(l.event, Event::Size { .. })).count() >= 6);
         assert!(got.iter().filter(|l| matches!(l.event, Event::Size { .. })).count() >= 6, "the walks run");
@@ -457,7 +716,7 @@ mod tests {
         let fake = Arc::new(Fake::default());
         let src: Arc<dyn Source> = fake.clone();
         loader.request(2, src.clone(), req(8, 1, "endless"));
-        loader.request(3, src.clone(), req(8, 1, "endless"));
+        loader.request(3, src.clone(), req(8, 1, "endless-too"));
         wait_until(&loader, |g| g.iter().filter(|l| matches!(l.event, Event::Size { .. })).count() >= 4);
         // The same node of tree 2 again: its old walk stops; tree 3's node 8 is another node.
         loader.request(2, src, req(8, 2, "a"));
@@ -486,5 +745,152 @@ mod tests {
         let explode: Vec<&Event> = got.iter().filter(|l| l.key.node == 0).map(|l| &l.event).collect();
         assert!(matches!(explode[..], [Event::Listed { result: Ok(_), sized: true }, Event::SizesEnd]), "{explode:?}");
         assert!(got.iter().any(|l| l.key.node == 1 && l.event == Event::SizesEnd), "other feeds go on");
+    }
+
+    fn wait_dropped(fake: &Fake, loader: &Loader, n: usize) {
+        let t = Instant::now();
+        while fake.dropped.load(Ordering::SeqCst) < n && t.elapsed() < Duration::from_secs(5) {
+            loader.poll();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn one_walk_per_folder_for_every_tree_that_asks() {
+        let mut loader = Loader::new(2, || {});
+        let fake = Arc::new(Fake::default());
+        let src: Arc<dyn Source> = fake.clone();
+        // The share root, asked for by the tree, the folders pane and the table on connecting.
+        for tree in [1, 2, 3] {
+            loader.request(tree, src.clone(), req(0, 5, "slow-sized"));
+        }
+        let got = wait_idle(&loader);
+        assert_eq!(fake.lists("slow-sized"), 1, "one listing and one walk");
+        let first = of(&got, 1, 0);
+        assert!(matches!(first[0], Event::Listed { result: Ok(_), sized: true }), "{first:?}");
+        let done = |b| DirSize { bytes: b, files: 2, done: true, partial: false };
+        assert_eq!(
+            first[1..],
+            [
+                Event::Size { name: "sized-child".into(), size: done(7) },
+                Event::Size { name: "other".into(), size: done(9) },
+                Event::SizesEnd,
+            ]
+        );
+        assert_eq!(of(&got, 2, 0), first, "every tree gets every event");
+        assert_eq!(of(&got, 3, 0), first);
+    }
+
+    #[test]
+    fn a_late_request_takes_in_the_walk_with_its_totals_so_far() {
+        let mut loader = Loader::new(2, || {});
+        let fake = Arc::new(Fake::default());
+        let src: Arc<dyn Source> = fake.clone();
+        loader.request(1, src.clone(), req(3, 1, "endless"));
+        let got = wait_until(&loader, |g| sizes_of(g, 1, 3) >= 3);
+        let last = got
+            .iter()
+            .rev()
+            .find_map(|l| match &l.event {
+                Event::Size { size, .. } => Some(size.bytes),
+                _ => None,
+            })
+            .unwrap();
+        // The folder was expanded; now it is clicked and the table asks for it too.
+        loader.begin_batch();
+        loader.request(2, src, req(0, 9, "endless"));
+        let now = of(&loader.poll(), 2, 0);
+        assert!(matches!(now.first(), Some(Event::Listed { result: Ok(_), sized: true })), "{now:?}");
+        assert!(
+            matches!(now.get(1), Some(Event::Size { size, .. }) if size.bytes >= last),
+            "the totals so far, at once: {now:?}"
+        );
+        assert_eq!(fake.lists("endless"), 1, "no second walk");
+        let more = wait_until(&loader, |g| sizes_of(g, 2, 0) >= 2 && sizes_of(g, 1, 3) >= 2);
+        assert!(sizes_of(&more, 2, 0) >= 2 && sizes_of(&more, 1, 3) >= 2, "both go on getting sizes");
+    }
+
+    #[test]
+    fn a_refresh_walks_again_once_for_every_tree_that_refreshes() {
+        let mut loader = Loader::new(2, || {});
+        let fake = Arc::new(Fake::default());
+        let src: Arc<dyn Source> = fake.clone();
+        loader.request(1, src.clone(), req(0, 1, "endless"));
+        wait_until(&loader, |g| sizes_of(g, 1, 0) >= 2);
+        // After a transfer: the tree and the table read the folder again in the same frame.
+        loader.begin_batch();
+        loader.request(1, src.clone(), fresh(0, 2, "endless"));
+        loader.request(3, src, fresh(0, 7, "endless"));
+        let got = wait_until(&loader, |g| sizes_of(g, 1, 0) >= 2 && sizes_of(g, 3, 0) >= 2);
+        assert_eq!(fake.lists("endless"), 2, "one new walk, shared");
+        assert!(got.iter().all(|l| l.key.tree != 1 || l.key.generation == 2), "the old walk is not taken in");
+        wait_dropped(&fake, &loader, 1);
+        assert_eq!(fake.dropped.load(Ordering::SeqCst), 1, "nobody shows the old walk any more");
+    }
+
+    #[test]
+    fn every_disk_walk_gets_its_turn() {
+        let mut loader = Loader::new(2, || {});
+        let src: Arc<dyn Source> = Arc::new(Fake::default());
+        // More walks than size threads; the oldest must not wait for the newer ones to end.
+        for node in 0..4 {
+            loader.request(1, src.clone(), req(node, 1, &format!("endless-{node}")));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let got = wait_until(&loader, |g| (0..4).all(|n| sizes_of(g, 1, n) >= 5));
+        for n in 0..4 {
+            assert!(sizes_of(&got, 1, n) >= 5, "walk {n} had {} turns", sizes_of(&got, 1, n));
+        }
+    }
+
+    #[test]
+    fn network_walks_wait_on_their_own_threads() {
+        let mut loader = Loader::new(4, || {});
+        let fake = Arc::new(Fake::default());
+        let src: Arc<dyn Source> = fake.clone();
+        for node in 0..4 {
+            loader.request(1, src.clone(), req(node, 1, &format!("net-{node}")));
+        }
+        let got = wait_until(&loader, |g| (0..4).all(|n| sizes_of(g, 1, n) >= 2));
+        assert!((0..4).all(|n| sizes_of(&got, 1, n) >= 2), "every network walk goes on");
+        assert_eq!(fake.net_most.load(Ordering::SeqCst), 4, "all four wait at the same time");
+        loader.request(1, src, req(9, 1, "sized"));
+        let got = wait_until(&loader, |g| of(g, 1, 9).contains(&Event::SizesEnd));
+        assert!(of(&got, 1, 9).contains(&Event::SizesEnd), "a disk walk is not held up behind them");
+    }
+
+    #[test]
+    fn a_collapsed_folder_stops_its_walk_unless_another_tree_shows_it() {
+        let mut loader = Loader::new(2, || {});
+        let fake = Arc::new(Fake::default());
+        let src: Arc<dyn Source> = fake.clone();
+        loader.request(1, src.clone(), req(0, 1, "endless"));
+        loader.request(2, src, req(4, 1, "endless"));
+        wait_until(&loader, |g| sizes_of(g, 1, 0) >= 2 && sizes_of(g, 2, 4) >= 2);
+        loader.stop(1, 0, 0);
+        loader.stop(1, 0, 1);
+        std::thread::sleep(Duration::from_millis(60));
+        loader.poll();
+        let got = wait_until(&loader, |g| sizes_of(g, 2, 4) >= 3);
+        assert_eq!(sizes_of(&got, 1, 0), 0, "the collapsed tree gets no more sizes");
+        assert!(sizes_of(&got, 2, 4) >= 3, "the other tree still does");
+        assert_eq!(fake.dropped.load(Ordering::SeqCst), 0, "the walk goes on for the other tree");
+        loader.stop(2, 4, 1);
+        wait_dropped(&fake, &loader, 1);
+        assert_eq!(fake.dropped.load(Ordering::SeqCst), 1, "nobody shows it: the walk stops");
+        wait_idle(&loader);
+    }
+
+    #[test]
+    fn a_folder_collapsed_while_listing_gets_its_listing_without_sizes() {
+        let mut loader = Loader::new(2, || {});
+        let fake = Arc::new(Fake::default());
+        let src: Arc<dyn Source> = fake.clone();
+        loader.request(1, src, req(0, 1, "slow-endless"));
+        loader.stop(1, 0, 1);
+        let got = wait_idle(&loader);
+        let events = of(&got, 1, 0);
+        assert!(matches!(events[..], [Event::Listed { result: Ok(_), sized: false }]), "{events:?}");
+        assert_eq!(fake.dropped.load(Ordering::SeqCst), 1, "the walk never started");
     }
 }

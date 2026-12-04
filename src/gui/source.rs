@@ -28,6 +28,11 @@ pub use crate::dirsize::{DirSize, SizeEvent};
 /// block for a while (a walk slice, a network read); stop calling it to give up.
 pub trait SizeFeed: Send {
     fn next(&mut self) -> SizeEvent;
+    /// True when `next` mostly waits on the network rather than walking a disk: such a feed
+    /// gets a thread of its own instead of taking turns with the disk walks.
+    fn waits_on_network(&self) -> bool {
+        false
+    }
 }
 
 /// A listing and, when the source can tell, the sizes of its folders to follow.
@@ -152,6 +157,27 @@ pub fn local_roots() -> Vec<(String, PathBuf, RootKind)> {
     out
 }
 
+/// True for a folder on another PC: a UNC path or a mapped network drive. Their folders are
+/// not walked for sizes (a whole NAS over SMB).
+pub fn on_network(path: &str) -> bool {
+    const REMOTE: u32 = 4;
+    let p = match path.strip_prefix(r"\\?\") {
+        Some(rest) if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case("UNC\\") => return true,
+        Some(rest) => rest,
+        None => path,
+    };
+    if p.starts_with(r"\\") || p.starts_with("//") {
+        return true;
+    }
+    let b = p.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        let root = wide(&format!("{}:\\", b[0] as char));
+        // SAFETY: `root` is NUL-terminated.
+        return unsafe { windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(root.as_ptr()) } == REMOTE;
+    }
+    false
+}
+
 impl Source for LocalSource {
     fn list(&self, path: &str) -> Result<Dir> {
         if path.is_empty() {
@@ -169,6 +195,10 @@ impl Source for LocalSource {
     }
     fn list_sized(&self, path: &str) -> Result<Listed> {
         let dir = self.list(path)?;
+        if on_network(path) {
+            // Files keep their own sizes; their folders are not walked.
+            return Ok(Listed { dir, sizes: None });
+        }
         let folders: std::collections::VecDeque<String> =
             dir.entries.iter().filter(|e| e.is_dir).map(|e| e.name.clone()).collect();
         let sizes = (!folders.is_empty())
@@ -210,6 +240,9 @@ struct RemoteSizes(crate::client::SizeStream);
 impl SizeFeed for RemoteSizes {
     fn next(&mut self) -> SizeEvent {
         self.0.next_event()
+    }
+    fn waits_on_network(&self) -> bool {
+        true
     }
 }
 
@@ -303,6 +336,18 @@ mod tests {
         let no_folders = LocalSource.list_sized(d.to_str().unwrap()).unwrap();
         assert!(no_folders.sizes.is_none(), "nothing to walk");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn network_folders_are_told_apart_from_local_ones() {
+        assert!(on_network(r"\\nas\share\backup"));
+        assert!(on_network(r"\\?\UNC\nas\share"));
+        assert!(on_network("//nas/share"));
+        assert!(!on_network(r"C:\Users"));
+        assert!(!on_network(r"\\?\C:\Users"));
+        assert!(!on_network(""));
+        let c = std::env::temp_dir();
+        assert!(!on_network(c.to_str().unwrap()), "the temp folder is on a local disk");
     }
 
     #[test]
