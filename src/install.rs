@@ -337,6 +337,11 @@ impl Drop for ProgramStage {
     }
 }
 
+/// The lock file of an installer in `dir`. Uninstall removes one left behind.
+const INSTALL_LOCK: &str = ".tailpipe-install.lock";
+
+/// Hold [`INSTALL_LOCK`] in `dir` while installing. The exclusive share mode is the lock, not
+/// the file's existence: a file left by a power loss is opened again, and deleted on close.
 fn install_lock(dir: &Path) -> Result<File> {
     use windows_sys::Win32::Foundation::GENERIC_WRITE;
     use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_OPEN_REPARSE_POINT};
@@ -344,9 +349,9 @@ fn install_lock(dir: &Path) -> Result<File> {
         .write(true)
         .access_mode(GENERIC_WRITE | DELETE)
         .share_mode(0)
-        .create_new(true)
+        .create(true)
         .custom_flags(FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(dir.join(".tailpipe-install.lock"))
+        .open(dir.join(INSTALL_LOCK))
         .with_context(|| format!("lock {} for installation", dir.display()))
 }
 
@@ -634,7 +639,7 @@ pub fn prepare_cli_service(source_config: &Path) -> Result<(PathBuf, PathBuf, Co
 
 /// The files of the data folder that the installer and the service own.
 const DATA_FILES: [&str; 4] = [config::FILE_NAME, "tailpipe.toml.new", "tailpipe.log", "tailpipe.log.old"];
-const PROGRAM_FILES: [&str; 4] = [GUI_EXE, CLI_EXE, "tailpipe.exe.old", "tailpipe-cli.exe.old"];
+const PROGRAM_FILES: [&str; 5] = [GUI_EXE, CLI_EXE, "tailpipe.exe.old", "tailpipe-cli.exe.old", INSTALL_LOCK];
 
 #[derive(Debug, Default)]
 pub struct UninstallReport {
@@ -1245,6 +1250,26 @@ mod tests {
         assert!(!layout.program_dir.join("tailpipe-cli.exe.old").exists());
         drop(stage);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A lock file left by a power loss does not block later installs, and uninstall removes it.
+    #[test]
+    fn a_stale_install_lock_is_reused_and_removed_by_uninstall() {
+        let (root, layout) = setup("stale-lock");
+        let mut sys = FakeSystem::default();
+        run_install(&plan(&generate_psk(), None, false, false), &layout, &mut sys).unwrap();
+        let lock = layout.program_dir.join(".tailpipe-install.lock");
+        fs::write(&lock, b"").unwrap();
+        let held = install_lock(&layout.program_dir).expect("a stale lock file is opened");
+        assert!(install_lock(&layout.program_dir).is_err(), "a held lock still excludes a second installer");
+        drop(held);
+        assert!(!lock.exists(), "the lock goes when it is released");
+        run_install(&plan(&generate_psk(), None, false, true), &layout, &mut sys).unwrap();
+        fs::write(&lock, b"").unwrap();
+        let report = run_uninstall(&layout, &mut sys, false).unwrap();
+        assert!(!report.program.kept, "{report:?}");
+        assert!(!layout.program_dir.exists(), "a stale lock does not keep the program folder");
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
