@@ -23,6 +23,7 @@ use crate::proto::{
 use crate::receiver::RecvConflicts;
 use crate::session::{self, Params, Summary};
 use crate::telemetry::{Stats, Ui};
+use crate::tune;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 /// A listing is at most `LIST_LIMIT` entries in batches, plus a truncation note.
@@ -46,11 +47,29 @@ pub struct Options {
     pub busy_retry: Option<Duration>,
     pub debug_drop_stream_after: Option<u64>,
     pub debug_abort_after_acks: Option<u64>,
+    /// Automatic mode: the measurement store to read instead of [`tune::Store::default_path`].
+    pub tuning_store: Option<PathBuf>,
 }
 
 impl Options {
-    fn apply(&self, cfg: &Config) -> Result<Config> {
+    /// The effective config for one transfer with `host`, and whether the sending side may
+    /// adapt its zstd level. Automatic mode (`transfer.auto`) first chooses the session
+    /// parameters from the stored measurement (design auto-tune §4); the per-run overrides
+    /// apply on top either way.
+    fn apply(&self, cfg: &Config, host: &str, push: bool) -> Result<(Config, bool)> {
         let mut c = cfg.clone();
+        let adaptive = c.transfer.auto && {
+            let store = tune::Store::open(&self.tuning_store.clone().unwrap_or_else(tune::Store::default_path));
+            let profile = store.get(host);
+            let p = tune::choose(profile.as_ref(), push, &c.transfer);
+            tune::apply(&mut c.transfer, &p);
+            let source = match &profile {
+                Some(pr) => format!("from the measurement of {}", measured_at(pr.measured_at)),
+                None => "no measurement, defaults".to_string(),
+            };
+            log::info!("auto-tune {} {host}: {p} ({source})", if push { "push to" } else { "pull from" });
+            p.adaptive
+        };
         if let Some(v) = self.streams {
             c.transfer.data_streams = v;
         }
@@ -64,8 +83,14 @@ impl Options {
         c.transfer.debug_abort_after_acks = self.debug_abort_after_acks;
         c.transfer.validate()?;
         c.psk_bytes()?;
-        Ok(c)
+        Ok((c, adaptive))
     }
+}
+
+fn measured_at(unix: i64) -> String {
+    chrono::DateTime::from_timestamp(unix, 0)
+        .map(|t| t.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
+        .unwrap_or_else(|| "?".into())
 }
 
 struct Connected {
@@ -248,11 +273,14 @@ fn connect(cfg: &Config, host: &str, operation: u8, remote: &str, opts: &Options
         slab: ack.slab_size as usize,
         streams: ack.streams,
         zstd_level: t.zstd_level as i32,
+        adaptive_zstd: None,
         t: t.clone(),
         ui,
         label: if operation == op::PUSH { "push".into() } else { "pull".into() },
         stats: opts.stats.clone().unwrap_or_default(),
     };
+    params.stats.streams.store(ack.streams as u64, std::sync::atomic::Ordering::Relaxed);
+    params.stats.slab.store(ack.slab_size as u64, std::sync::atomic::Ordering::Relaxed);
     log::info!("connected to {host} ({addr}): slab {} MiB, {} streams", ack.slab_size >> 20, ack.streams);
     Ok(Connected { ctrl, dialer, params, abort })
 }
@@ -260,7 +288,7 @@ fn connect(cfg: &Config, host: &str, operation: u8, remote: &str, opts: &Options
 /// Upload `source` (file or folder; trailing separator = folder contents) to `remote_dir`
 /// below the server's shared folder.
 pub fn push(cfg: &Config, source: &str, host: &str, remote_dir: &str, opts: &Options) -> Result<Summary> {
-    let cfg = opts.apply(cfg)?;
+    let (cfg, adaptive) = opts.apply(cfg, host, true)?;
     check_cancelled(&opts.abort.clone().unwrap_or_default())?;
     let (src, contents_only) = pathutil::local_source(source)?;
     let en = manifest::enumerate(&src, contents_only)?;
@@ -273,8 +301,14 @@ pub fn push(cfg: &Config, source: &str, host: &str, remote_dir: &str, opts: &Opt
         crate::telemetry::fmt_bytes(en.total_bytes()),
         pathutil::display(&src)
     );
-    let flags = if opts.on_conflict.asks() { client_flag::ASK_CONFLICTS } else { 0 };
-    let c = connect(&cfg, host, op::PUSH, remote_dir, opts, flags)?;
+    let mut flags = if opts.on_conflict.asks() { client_flag::ASK_CONFLICTS } else { 0 };
+    if adaptive {
+        flags |= client_flag::ADAPTIVE_ZSTD;
+    }
+    let mut c = connect(&cfg, host, op::PUSH, remote_dir, opts, flags)?;
+    if adaptive {
+        c.params.adaptive_zstd = Some(tune::AUTO_MAX_LEVEL.max(cfg.transfer.zstd_level));
+    }
     let res = crate::sender::run(
         &c.ctrl,
         SendConns::Dial(c.dialer),
@@ -290,11 +324,14 @@ pub fn push(cfg: &Config, source: &str, host: &str, remote_dir: &str, opts: &Opt
 
 /// Download `remote` (file or folder below the server's shared folder) into `local_dir`.
 pub fn pull(cfg: &Config, host: &str, remote: &str, local_dir: &str, opts: &Options) -> Result<Summary> {
-    let cfg = opts.apply(cfg)?;
+    let (cfg, adaptive) = opts.apply(cfg, host, false)?;
     let dir = PathBuf::from(local_dir);
     std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
     let base = crate::receiver::ReceiveDirectory::root(&dir).with_context(|| format!("open {}", dir.display()))?;
-    let c = connect(&cfg, host, op::PULL, remote, opts, 0)?;
+    // The server is the sender: the flag lets it adapt (an old server ignores it and keeps
+    // the requested starting level).
+    let flags = if adaptive { client_flag::ADAPTIVE_ZSTD } else { 0 };
+    let c = connect(&cfg, host, op::PULL, remote, opts, flags)?;
     let mode = RecvConflicts::Local(opts.on_conflict.clone());
     let res = crate::receiver::run_at(&c.ctrl, RecvConns::Dial(c.dialer), base, &c.params, &c.abort, mode);
     session::close(c.ctrl, &res);

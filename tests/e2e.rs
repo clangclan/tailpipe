@@ -703,3 +703,71 @@ fn overwrite_policy_is_the_library_default() {
     assert_eq!(read_text(&dst.join("a.txt")), "new-a!");
     assert_eq!(read_text(&dst.join("b.txt")), "new-b!");
 }
+
+/// A measurement store holding `up`/`down` (1-stream and 4-stream rates) for the loopback host.
+fn tuning_store(dir: &Path, up: (f64, f64), down: (f64, f64)) -> PathBuf {
+    use tailpipe::bench::{DirResult, NetProfile, RunResult};
+    use tailpipe::tune::{CpuProfile, Profile, Store};
+    let run = |bps: f64| RunResult { bytes_per_sec: bps, rtt_ms: 1.0, retrans_pct: None };
+    let d = |(one, four): (f64, f64)| DirResult { one: run(one), four: run(four) };
+    let path = dir.join("tuning.json");
+    let profile = Profile {
+        measured_at: 1_780_000_000,
+        version: "0.4.0".into(),
+        net: NetProfile { up: d(up), down: d(down) },
+        cpu: CpuProfile { cores: 8, zstd_mbps: vec![(1, 500.0), (3, 250.0), (6, 90.0), (9, 50.0)] },
+    };
+    Store::open(&path).put("127.0.0.1", &profile).unwrap();
+    path
+}
+
+#[test]
+fn auto_push_uses_the_stored_measurement() {
+    let dir = scratch("auto-push");
+    let (src, root, back) = (dir.join("src"), dir.join("root"), dir.join("back"));
+    write(&src.join("notes.txt"), &text(7, 3 * MIB));
+    write_big(&src.join("random.bin"), 8, 5 * MIB + 3);
+    // Upload: 200 kB/s that does not scale (-> 2 streams, 1 MiB slabs). Download: 15 MB/s
+    // with 1 stream, 30 MB/s with 4 (-> 4 streams, 8 MiB slabs).
+    let store = tuning_store(&dir, (200e3, 210e3), (15e6, 30e6));
+    let srv = TestServer::start(&root, |_| {});
+    let stats = Arc::new(Stats::default());
+    let opts = Options { stats: Some(stats.clone()), tuning_store: Some(store.clone()), ..quiet() };
+    let s = push(&srv, &slash(&src), "", &opts).expect("auto push");
+    assert!(s.ok(), "{:?}", s.failures);
+    assert_same_tree(&src, &root);
+    let snap = stats.snapshot();
+    assert_eq!((snap.streams, snap.slab), (2, 1 << 20));
+    // Adaptive zstd starts at the chosen level (9 for this CPU and link) and stays in 1..=9.
+    assert!((1..=9).contains(&snap.zstd_level), "zstd level {}", snap.zstd_level);
+
+    // A pull from the same host uses the download measurement and asks the server to adapt.
+    let stats = Arc::new(Stats::default());
+    let opts = Options { stats: Some(stats.clone()), tuning_store: Some(store), ..quiet() };
+    let s = pull(&srv, "", &back.to_string_lossy(), &opts).expect("auto pull");
+    assert!(s.ok(), "{:?}", s.failures);
+    assert_same_tree(&src, &back);
+    let snap = stats.snapshot();
+    assert_eq!((snap.streams, snap.slab), (4, 8 << 20));
+}
+
+#[test]
+fn manual_mode_keeps_config_values() {
+    let dir = scratch("manual-mode");
+    let (src, root) = (dir.join("src"), dir.join("root"));
+    write(&src.join("notes.txt"), &text(9, 3 * MIB));
+    let store = tuning_store(&dir, (200e3, 210e3), (200e3, 210e3));
+    let srv = TestServer::start(&root, |_| {});
+    let mut cfg = srv.client_cfg();
+    cfg.transfer.auto = false;
+    cfg.transfer.slab_size_mib = 2;
+    cfg.transfer.data_streams = 3;
+    cfg.transfer.zstd_level = 4;
+    let stats = Arc::new(Stats::default());
+    let opts = Options { stats: Some(stats.clone()), tuning_store: Some(store), ..quiet() };
+    let s = client::push(&cfg, &slash(&src), "127.0.0.1", "", &opts).expect("manual push");
+    assert!(s.ok(), "{:?}", s.failures);
+    assert_same_tree(&src, &root);
+    let snap = stats.snapshot();
+    assert_eq!((snap.streams, snap.slab, snap.zstd_level), (3, 2 << 20, 4));
+}

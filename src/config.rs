@@ -54,6 +54,11 @@ pub struct TransferConfig {
     /// Extra mtime tolerance when deciding whether an existing file is up to date.
     pub mtime_tolerance_ms: u64,
 
+    /// Automatic mode: the exact socket buffer size in bytes chosen by `tune::apply`
+    /// (`socket_buf_mib` holds it rounded up). Not part of the config file.
+    #[serde(skip)]
+    pub socket_buf_bytes: Option<usize>,
+
     /// Test hook: drop data stream 0 once after this many blocks were written to it.
     #[serde(skip)]
     pub debug_drop_stream_after: Option<u64>,
@@ -126,6 +131,7 @@ impl Default for TransferConfig {
             max_pool_slabs_rx: 96,
             heartbeat_timeout_s: 10,
             mtime_tolerance_ms: 0,
+            socket_buf_bytes: None,
             debug_drop_stream_after: None,
             debug_abort_after_acks: None,
             #[cfg(test)]
@@ -151,7 +157,7 @@ impl TransferConfig {
     }
 
     pub fn socket_buf(&self) -> usize {
-        self.socket_buf_mib as usize * 1024 * 1024
+        self.socket_buf_bytes.unwrap_or(self.socket_buf_mib as usize * 1024 * 1024)
     }
 }
 
