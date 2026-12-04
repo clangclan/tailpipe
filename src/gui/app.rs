@@ -868,6 +868,10 @@ impl App {
         if let Some(root) = crate::update::staging_root() {
             crate::update::Staging::clean_abandoned(&root);
         }
+        // 0.3.0 downloaded into `update\<version>` and never removed it.
+        if let Some(legacy) = crate::update::legacy_download_root() {
+            crate::update::remove_legacy_downloads(&legacy);
+        }
         self.updater.start_checks(ctx);
     }
 

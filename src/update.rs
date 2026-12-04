@@ -329,6 +329,42 @@ pub fn staging_root() -> Option<PathBuf> {
     }
 }
 
+/// `%LOCALAPPDATA%\Tailpipe\update`: where 0.3.0 windows downloaded updates, one folder per
+/// version. Nothing uses it any more; [`remove_legacy_downloads`] clears it.
+pub fn legacy_download_root() -> Option<PathBuf> {
+    staging_root().and_then(|r| r.parent().map(|p| p.join("update")))
+}
+
+/// Remove `dir` (0.3.0's download folder), best effort. Links and junctions are removed as
+/// links: nothing they point at is touched.
+pub fn remove_legacy_downloads(dir: &Path) {
+    let Ok(md) = fs::symlink_metadata(dir) else { return };
+    let removed = if md.is_symlink() || is_reparse_point(&md) {
+        // A link or junction: remove the link itself.
+        fs::remove_dir(dir).or_else(|_| fs::remove_file(dir))
+    } else if md.is_dir() {
+        // std's `remove_dir_all` removes links inside as links and does not follow them.
+        fs::remove_dir_all(dir)
+    } else {
+        return;
+    };
+    match removed {
+        Ok(()) => log::info!("removed the old update downloads in {}", dir.display()),
+        Err(e) => log::warn!("could not remove the old update downloads in {}: {e}", dir.display()),
+    }
+}
+
+#[cfg(windows)]
+fn is_reparse_point(md: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    md.file_attributes() & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+#[cfg(not(windows))]
+fn is_reparse_point(_: &fs::Metadata) -> bool {
+    false
+}
+
 #[cfg(windows)]
 pub(crate) fn stage_suffix() -> Result<String> {
     let mut random = [0u8; 16];
@@ -538,6 +574,55 @@ mod tests {
         assert!(version_newer("0.2.1-rc.alpha", "0.2.1-rc.999"));
         assert!(!version_newer("0.2.1-rc.1+build.2", "0.2.1-rc.1+build.1"));
         assert!(!version_newer("0.2.1+build", "0.2.1"));
+    }
+
+    #[cfg(windows)]
+    fn junction(link: &Path, target: &Path) {
+        let ok = std::process::Command::new("cmd")
+            .arg("/c")
+            .arg("mklink")
+            .arg("/J")
+            .arg(link)
+            .arg(target)
+            .output()
+            .unwrap()
+            .status
+            .success();
+        assert!(ok, "mklink /J");
+    }
+
+    /// 0.3.0's download folder goes; what its links point at stays.
+    #[cfg(windows)]
+    #[test]
+    fn legacy_downloads_are_removed_without_following_links() {
+        let root = temp_dir("legacy-downloads");
+        let outside = root.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("keep.txt"), b"mine").unwrap();
+        let legacy = root.join("update");
+        fs::create_dir_all(legacy.join("0.3.0")).unwrap();
+        fs::write(legacy.join("0.3.0").join("tailpipe.exe"), b"MZ old download").unwrap();
+        junction(&legacy.join("0.3.0").join("link"), &outside);
+        remove_legacy_downloads(&legacy);
+        assert!(!legacy.exists(), "the legacy folder is gone");
+        assert_eq!(fs::read(outside.join("keep.txt")).unwrap(), b"mine");
+        // The folder itself a junction: only the link goes.
+        junction(&legacy, &outside);
+        remove_legacy_downloads(&legacy);
+        assert!(!legacy.exists());
+        assert_eq!(fs::read(outside.join("keep.txt")).unwrap(), b"mine");
+        // Nothing there: nothing happens.
+        remove_legacy_downloads(&legacy);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn legacy_download_root_is_next_to_the_requests() {
+        if let (Some(legacy), Some(requests)) = (legacy_download_root(), staging_root()) {
+            assert_eq!(legacy.parent(), requests.parent());
+            assert_eq!(legacy.file_name().unwrap(), "update");
+        }
     }
 
     #[cfg(windows)]
