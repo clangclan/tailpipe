@@ -271,3 +271,23 @@ fn stray_sizes_are_ignored_and_other_messages_end_the_stream() {
     );
     assert_eq!(sizes.next_event(), SizeEvent::End);
 }
+
+#[test]
+fn unreadable_folders_are_sent_as_partial() {
+    if !permissions_can_deny_listing() {
+        return;
+    }
+    let dir = scratch("sizes-partial");
+    let root = dir.join("root");
+    write(&root.join("mixed/a.txt"), b"abc");
+    write(&root.join("mixed/locked/secret.txt"), &[0u8; 5000]);
+    write(&root.join("locked/secret.txt"), &[0u8; 7000]);
+    write(&root.join("open/b.txt"), b"bb");
+    let _locks = [Locked::new(&root.join("mixed/locked")), Locked::new(&root.join("locked"))];
+    let srv = TestServer::start(&root, |_| {});
+    let (_, mut sizes) = client::list_sized(&srv.client_cfg(), HOST, "").unwrap();
+    let done = finals(&drain(&mut sizes, &["locked", "mixed", "open"], Duration::from_secs(20)));
+    assert_eq!(done["mixed"], DirSize { bytes: 3, files: 1, done: true, partial: true });
+    assert_eq!(done["locked"], DirSize { bytes: 0, files: 0, done: true, partial: true });
+    assert_eq!(done["open"], DirSize { bytes: 2, files: 1, done: true, partial: false });
+}
