@@ -60,6 +60,42 @@ fn queue_runs_a_push_and_reports_done() {
     assert!(q.jobs().is_empty());
 }
 
+/// Automatic mode in the queue reads the store it is given, and none without one (never the
+/// user's real `%LOCALAPPDATA%\Tailpipe\tuning.json`).
+#[test]
+fn queue_reads_the_tuning_store_it_is_given() {
+    use tailpipe::bench::{DirResult, NetProfile, RunResult};
+    use tailpipe::tune::{CpuProfile, Profile, Store};
+    let dir = scratch("q-tuning");
+    let root = dir.join("root");
+    let src = dir.join("src").join("notes.txt");
+    write(&src, &vec![b'a'; 64 << 10]);
+    // An upload that does not scale with streams: automatic mode picks 2 (the config says 4).
+    let run = |bps: f64| RunResult { bytes_per_sec: bps, rtt_ms: 1.0, retrans_pct: None };
+    let flat = DirResult { one: run(200e3), four: run(210e3) };
+    let profile = Profile {
+        measured_at: 1_780_000_000,
+        version: "0.4.0".into(),
+        net: NetProfile { up: flat, down: flat },
+        cpu: CpuProfile { cores: 8, zstd_mbps: vec![(1, 500.0), (3, 250.0), (6, 90.0), (9, 50.0)] },
+    };
+    let store = dir.join("tuning.json");
+    Store::open(&store).put("127.0.0.1", &profile).unwrap();
+
+    let srv = TestServer::start(&root, |_| {});
+    assert!(srv.client_cfg().transfer.auto && srv.client_cfg().transfer.data_streams == 4);
+    let q = queue(&srv);
+    q.set_tuning_store(Some(store));
+    let id = q.add(push_spec(&src, ""));
+    assert_eq!(wait_until(&q, id, 15, |j| j.state.is_finished()).state, JobState::Done);
+    assert_eq!(q.stats(id).unwrap().streams, 2, "the stored measurement chose the streams");
+
+    q.set_tuning_store(None);
+    let id = q.add(push_spec(&src, "again"));
+    assert_eq!(wait_until(&q, id, 15, |j| j.state.is_finished()).state, JobState::Done);
+    assert_eq!(q.stats(id).unwrap().streams, 4, "no store: the defaults");
+}
+
 #[test]
 fn queue_runs_jobs_for_one_host_in_order() {
     let dir = scratch("q-order");
