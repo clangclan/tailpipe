@@ -32,6 +32,13 @@ pub fn query(s: &TcpStream) -> Option<TcpInfo> {
     imp::query(s)
 }
 
+/// Linux's `tcpi_bytes_acked` counts the SYN (and, once acknowledged, the FIN) as one byte
+/// each; take those out so acknowledged payload never exceeds the payload sent (`out`).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn linux_acked(raw: u64, out: u64) -> u64 {
+    raw.saturating_sub(1).min(out)
+}
+
 #[cfg(windows)]
 mod imp {
     use super::TcpInfo;
@@ -160,7 +167,7 @@ mod imp {
             (k.bytes_sent, k.bytes_retrans)
         } else {
             // Older kernels: acknowledged bytes, retransmissions estimated from segments.
-            (k.bytes_acked, k.total_retrans as u64 * k.snd_mss as u64)
+            (k.bytes_acked.saturating_sub(1), k.total_retrans as u64 * k.snd_mss as u64)
         };
         Some(TcpInfo {
             rtt_us: k.rtt,
@@ -168,7 +175,7 @@ mod imp {
             bytes_out: out,
             bytes_in: k.bytes_received,
             bytes_retrans: retrans,
-            bytes_acked: k.bytes_acked,
+            bytes_acked: super::linux_acked(k.bytes_acked, out),
             cwnd: k.snd_cwnd.saturating_mul(k.snd_mss),
             mss: k.snd_mss,
         })
@@ -218,6 +225,16 @@ mod tests {
         // The reader consumed everything, so the writer's kernel has seen it acknowledged.
         assert!(ia.bytes_acked >= N as u64, "writer bytes_acked {}", ia.bytes_acked);
         assert!(ia.bytes_acked <= ia.bytes_out, "acked {} > out {}", ia.bytes_acked, ia.bytes_out);
+    }
+
+    #[test]
+    fn linux_acked_bytes_leave_out_syn_and_fin() {
+        use super::linux_acked;
+        assert_eq!(linux_acked(4_194_305, 4_194_304), 4_194_304, "the SYN is not data");
+        assert_eq!(linux_acked(4_194_306, 4_194_304), 4_194_304, "nor is the FIN");
+        assert_eq!(linux_acked(1, 0), 0, "handshake only");
+        assert_eq!(linux_acked(0, 0), 0);
+        assert_eq!(linux_acked(501, 9000), 500, "data still in flight");
     }
 
     #[cfg(windows)]
