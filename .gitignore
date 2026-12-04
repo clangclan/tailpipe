@@ -5,3 +5,4 @@
 # Real configs contain the pre-shared key.
 tailpipe.toml
 /.superpowers/
+/.claude/

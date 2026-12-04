@@ -1,4 +1,4 @@
-# Tailpipe 구현 설계 (v0.2)
+# Tailpipe 구현 설계 (v0.4)
 
 원본 명세: [`tailscale.md`](../tailscale.md) (TSFT v1.0). 이 문서는 명세를 Rust로 구현하면서 **결정한 사항과 명세에서 달라진 점**만 기록한다. 제품 이름은 Tailpipe이고, 전송 프로토콜 이름(TSFT)과 임시 파일 이름(`.tsft.part`/`.tsft.ckpt`)은 그대로 둔다. GUI 설계: [`superpowers/specs/2026-12-04-tailpipe-gui-design.md`](superpowers/specs/2026-12-04-tailpipe-gui-design.md)
 
@@ -57,6 +57,10 @@
 | 25 | 읽지 못한 폴더 | Sender가 목록을 만들다 하위 폴더를 읽지 못하면(일부만 읽힌 경우 포함) 마지막 `MANIFEST_BATCH` 바로 뒤에 그 폴더의 FileID로 `FILE_RESULT(Status=IO_ERROR, "cannot list folder: <사유>")`를 **Sender → Receiver** 방향으로 보낸다. Receiver는 그 항목을 실패로 기록하고 답하지 않는다. 그 폴더는 만들지 않는다. 최상위 폴더 자체를 읽지 못하면 세션을 시작하지 않는다 | 읽지 못한 폴더가 빈 폴더 + "0 failed"로 끝나지 않게(양쪽 요약에 실패로, CLI 종료 코드 2) |
 | 26 | 원본 변경 감지 | Sender는 원본을 연 직후와 마지막으로 읽은 뒤 크기·mtime을 매니페스트와 비교해, 다르면 `REC_FILE_ABORT("changed during transfer …")`를 보낸다. 자동 재시도는 하지 않는다 | 대기 중에 바뀐 파일이 잘린 채로 커밋되지 않게. 다시 보내면 새 크기로 전송된다 |
 | 27 | 같은 목적지 동시 쓰기 | GUI와 CLI가 목적지별 운영체제 파일 잠금을 공유한다. 수신 계획 뒤 목적지 파일이 생기거나 교체되면 해당 항목을 실패 처리한다. 처음에 비어 있던 목적지는 기존 파일을 교체할 수 없는 방식으로 저장한다. | 충돌 응답을 기다리는 동안 다른 전송이 저장한 파일을 보존한다. |
+| 28 | 새 Op `4 BENCH` (0.4.0) | HELLO의 `Path` = `"upload"`/`"download"`(클라이언트 기준). 인증·세션 자리·`DATA_BIND`는 PUSH와 같고, 데이터 연결에는 버릴 난수 바이트가 흐른다. 서버는 250 ms마다 `0x0F BENCH_REPORT`(`ElapsedMs(4B)` `Bytes(8B)`, 받거나 쓴 누적 바이트)를 보내고, `SESSION_FINISH`·오류·10초 중 먼저 오는 때 끝낸다. 공유가 모두 꺼져 있으면 `DENIED`, 다른 Path는 `BAD_PATH`. 0.3.x 서버는 모르는 Op로 거부한다 | 자동 조정의 대역폭 측정. 사용자 결정: 버튼(`tailpipe-cli bench`, 설정의 **측정**)을 누를 때만 잰다 |
+| 29 | `client_flags` 비트 `0x2` `ADAPTIVE_ZSTD` (0.4.0) | 보내는 쪽이 zstd 수준을 HELLO의 수준에서 시작해 1·3·6·9 사이에서 옮긴다(PUSH 상한 9, PULL은 서버의 `max_zstd_level`). 옛 서버는 비트를 무시하고 요청 수준을 고정으로 쓴다 | 데이터·링크·CPU에 따라 병목이 다르다 |
+| 30 | 데이터 연결 입출력 | 블록 payload를 256 KiB 단위로 쓰고 읽으며 그때마다 바이트를 집계하고, 250 ms마다 OS의 TCP 정보(`SIO_TCP_INFO`/`TCP_INFO`: RTT, 보낸·받은·재전송 바이트)를 스트림별로 기록한다 | 속도 표시가 블록 단위 계단이 되지 않게. 전송 현황 창의 네트워크 바이트·RTT·재전송 |
+| 31 | 멈춤 판단 | 보내는 쪽은 60초 동안 ACK도 없고 데이터 연결에 쓴 바이트도 없을 때만 재전송하고 다시 연결한다 | 큰 블록 + 느린 링크에서 정상 전송을 끊던 문제 |
 
 ## 4. 스레드 파이프라인
 
@@ -70,6 +74,8 @@ Control:  Reader 스레드(heartbeat 감시) + Writer 스레드(ACK 묶어 보�
 - 슬래브 풀: 크기가 `compress_bound(slab)`인 버퍼를 미리 할당해 bounded 채널로 돌려 쓴다. 압축/해제 결과는 워커가 가진 버퍼와 **swap**하므로 메모리를 더 쓰지 않고 복사도 없다.
 - Unit 구성: 슬래브보다 작은 파일은 (디렉터리, 확장자, 이름) 순으로 정렬해 약 4슬래브 분량씩 묶는다. 슬래브 이상인 파일은 파일 하나가 Unit 하나다. 한 Unit은 Reader 하나가 순서대로 읽으므로 파일 해시를 스트리밍으로 계산할 수 있다.
 - 중단(abort): 공용 `Abort` 신호가 채널 대기를 깨우고 등록된 소켓을 `shutdown`해서 블로킹된 스레드를 모두 풀어 준다.
+- 자동 조정(`transfer.auto`, 기본 켬, `src/tune.rs`): 클라이언트가 그 기기의 저장된 측정(`%LOCALAPPDATA%\Tailpipe\tuning.json`)과 CPU 측정으로 슬랩 크기·스트림 수·소켓 버퍼·슬랩 수(메모리 예산 `memory_budget_mib` 안)·zstd 시작 수준과 작업자 수를 정해 HELLO로 제안한다. 측정이 없으면 기본값을 쓴다. 규칙은 [`superpowers/specs/2026-12-04-auto-tune-design.md`](superpowers/specs/2026-12-04-auto-tune-design.md) §4.
+- 적응형 zstd(#29): 조정기가 100 ms마다 압축 대기 큐와 전송 대기 큐가 찬 정도를 재고 2초마다 판단한다. 전송 대기가 75% 이상 찼고 압축한 블록이 있으면 한 단계 올리고, 전송 대기가 25% 이하이고 압축 대기가 75% 이상이면 한 단계 내린다.
 
 - 서버는 PUSH의 `CONFLICTS` 전송 또는 PULL의 `CONFLICT_PENDING` 수신 뒤 5분 안에 결정을 받지 못하면 세션을 종료하고 슬롯을 해제한다. 파일 목록 준비나 데이터 전송 중에는 이 제한을 적용하지 않는다.
 - 서버 종료 시 로컬 알림으로 리스너의 연결 대기를 깨우고 accept 스레드가 끝날 때까지 기다린다.
@@ -90,6 +96,7 @@ tailpipe-cli service install|uninstall|start|stop|status   # Windows 서비스 (
 tailpipe-cli push <LOCAL> <HOST>:[REMOTE_DIR]   [--on-conflict ask|overwrite|skip]
 tailpipe-cli pull <HOST>:<REMOTE_PATH> <LOCAL_DIR>   [--on-conflict ...]
 tailpipe-cli addrs                         # 감지된 Tailscale 주소
+tailpipe-cli bench <HOST>                  # 대역폭(Op 4)·CPU 측정을 저장하고 고를 값을 출력
 ```
 
 - 원본 경로가 `/` 또는 `\`로 끝나면 폴더 안의 내용만 보낸다(rsync 방식). 아니면 폴더 이름까지 포함해서 보낸다.
@@ -110,6 +117,8 @@ tailpipe-cli addrs                         # 감지된 Tailscale 주소
   - 서명이 맞고 더 새 버전이면 상단 바에 업데이트 버튼을 띄운다.
   - 버튼을 누르면 두 exe를 `%LOCALAPPDATA%\Tailpipe\update\<버전>\`에 받아 크기와 SHA-256을 확인한다. 그다음 받은 `tailpipe.exe`로 `admin install --plan`(`update: true`)을 UAC 한 번으로 실행하고, 설치된 새 exe를 띄운 뒤 창을 닫는다.
   - 릴리스는 서명 키가 있는 PC에서 `tools/release.ps1`로 만든다. 키를 GitHub에 두지 않는다.
+- 전송 현황 창(`src/gui/status_window.rs`, `history.rs`): 상단 바 버튼으로 여는 별도 OS 창. 1초마다 진행 중인 작업의 누적 값 차이를 더해 최근 5분을 그린다. 네트워크 = 보내는 쪽 TCP 보낸 바이트(받는 쪽은 받은 바이트, TCP 정보가 없으면 소켓에 쓴·읽은 바이트), 실질 = 받는 쪽이 반영한 파일 바이트.
+- 설정의 자동 조정 영역: 기기마다 측정 결과와 **측정** 버튼(`src/gui/measure.rs`, 전송 중에는 꺼짐).
 - 전송 대기열은 기기마다 작업 하나씩 차례로 돌린다. 같은 이름 파일 묻기(#19)는 대기열이 창에 대화 상자를 띄우고 사용자의 답을 기다린다.
 
 ## 7. 테스트
@@ -125,7 +134,8 @@ tailpipe-cli addrs                         # 감지된 Tailscale 주소
 - `tests/gui_snapshots.rs`: 가짜 PC·공유·기기로 창을 그려 `tests/snapshots/*.png`와 비교한다(나란히, 탐색기, 어두운 테마, 대기열, 같은 이름 대화 상자, 설정, 설치, 업데이트). 설치 화면의 체크 상자와 스위치가 접근성 이름을 갖는지도 본다.
 - 설치(UAC, 서비스, HKLM, 방화벽, 바로 가기)는 가짜 시스템(`install::System`)으로 단위 테스트하고, 실제 설치는 사람이 한 번 확인한다.
 - 숨겨진 테스트 옵션: `push/pull --debug-drop-stream-after N`, `--debug-abort-after-acks N`.
-- 참고 수치(이 PC 루프백, 릴리스 빌드, 기본 설정): 1 GiB(난수 512 MiB + 로그 텍스트 512 MiB) push 약 919 MB/s, pull 약 897 MB/s.
+- 참고 수치(이 PC 루프백, 릴리스 빌드, 기본 설정): 1 GiB(난수 512 MiB + 로그 텍스트 512 MiB) push 약 919 MB/s, pull 약 897 MB/s. 0.4.0 자동 조정(측정 없음): push 약 916 MB/s, pull 약 926 MB/s.
+- `tests/e2e_bench.rs`: BENCH 올리기·내리기 측정, 세션 자리 반환, 거부·BUSY, 취소. 자동 조정은 `tests/e2e.rs`의 저장된 측정 사용·수동 모드 테스트.
 
 ## 8. 아직 구현하지 않은 것
 
