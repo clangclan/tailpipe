@@ -3,7 +3,7 @@
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 
-use crate::fsio::mtime_ns;
+use crate::fsio::{metadata_redirects, mtime_ns};
 use crate::proto::{FileEntry, attr};
 
 #[derive(Debug, Clone)]
@@ -136,18 +136,10 @@ fn walk(dir: &Path, dir_rel: &str, dir_idx: Option<usize>, out: &mut Enumeration
     }
     children.sort_by(|a, b| a.0.cmp(&b.0));
     for (name, ent) in children {
-        let rel = if dir_rel.is_empty() { name } else { format!("{dir_rel}/{name}") };
-        let ft = match ent.file_type() {
-            Ok(t) => t,
-            Err(e) => {
-                out.warnings.push(format!("skipped {rel}: {e}"));
-                continue;
-            }
-        };
-        if ft.is_symlink() {
-            out.warnings.push(format!("skipped symbolic link / junction {rel}"));
+        if crate::pathutil::names_transfer_temp(&name) {
             continue;
         }
+        let rel = if dir_rel.is_empty() { name } else { format!("{dir_rel}/{name}") };
         let md = match ent.metadata() {
             Ok(m) => m,
             Err(e) => {
@@ -156,14 +148,22 @@ fn walk(dir: &Path, dir_rel: &str, dir_idx: Option<usize>, out: &mut Enumeration
             }
         };
         let abs = ent.path();
-        if ft.is_dir() {
+        match metadata_redirects(&abs, &md) {
+            Ok(false) => {}
+            Ok(true) => {
+                out.warnings.push(format!("skipped symbolic link / junction {rel}"));
+                continue;
+            }
+            Err(e) => {
+                out.warnings.push(format!("skipped {rel}: {e}"));
+                continue;
+            }
+        }
+        if md.is_dir() {
             out.entries.push(dir_entry(rel.clone(), abs.clone(), &md));
             let idx = out.entries.len() - 1;
             walk(&abs, &rel, Some(idx), out)?;
-        } else if ft.is_file() {
-            if crate::pathutil::is_transfer_temp(&rel) {
-                continue; // our own `.tsft.part` / `.tsft.ckpt` files are never sent
-            }
+        } else if md.is_file() {
             out.entries.push(file_entry(rel, abs, &md));
         } else {
             out.warnings.push(format!("skipped special file {rel}"));

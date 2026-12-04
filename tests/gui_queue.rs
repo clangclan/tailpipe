@@ -45,19 +45,66 @@ fn wait_until(q: &Queue, id: u64, secs: u64, done: impl Fn(&JobView) -> bool) ->
 fn queue_runs_a_push_and_reports_done() {
     let dir = scratch("q-push");
     let root = dir.join("root");
-    write(&dir.join("src").join("보고서 최종.txt"), b"hello tailpipe");
+    let contents = vec![b'x'; 1 << 20];
+    write(&dir.join("src").join("보고서 최종.txt"), &contents);
     let srv = TestServer::start(&root, |_| {});
     let q = queue(&srv);
+    let mut history = tailpipe::gui::history::History::new();
+    let start = Instant::now();
+    q.sample_history(&mut history, start);
     let id = q.add(push_spec(&dir.join("src").join("보고서 최종.txt"), ""));
     let j = wait_until(&q, id, 15, |j| j.state.is_finished());
     assert_eq!(j.state, JobState::Done);
     assert_eq!(j.fraction(), 1.0);
-    assert_eq!(std::fs::read(root.join("보고서 최종.txt")).unwrap(), b"hello tailpipe");
+    assert_eq!(std::fs::read(root.join("보고서 최종.txt")).unwrap(), contents);
     let fin = q.finished_since(0);
     assert!(fin.iter().any(|f| f.id == id && f.seq >= 1), "{fin:?}");
     assert!(q.finished_since(fin.last().unwrap().seq).is_empty());
     q.clear_finished();
     assert!(q.jobs().is_empty());
+    let step = Duration::from_secs(1);
+    assert!(q.sample_history(&mut history, start + step).is_empty());
+    let last = history.samples().back().unwrap();
+    assert_eq!(last.data_bps, contents.len() as f64);
+    assert!(last.net_bps > 0.0);
+    q.sample_history(&mut history, start + step * 2);
+    assert_eq!(history.samples().back().unwrap().data_bps, 0.0);
+}
+
+/// Automatic mode in the queue reads the store it is given, and none without one (never the
+/// user's real `%LOCALAPPDATA%\Tailpipe\tuning.json`).
+#[test]
+fn queue_reads_the_tuning_store_it_is_given() {
+    use tailpipe::bench::{DirResult, NetProfile, RunResult};
+    use tailpipe::tune::{CpuProfile, Profile, Store};
+    let dir = scratch("q-tuning");
+    let root = dir.join("root");
+    let src = dir.join("src").join("notes.txt");
+    write(&src, &vec![b'a'; 64 << 10]);
+    // An upload that does not scale with streams: automatic mode picks 2 (the config says 4).
+    let run = |bps: f64| RunResult { bytes_per_sec: bps, rtt_ms: 1.0, retrans_pct: None };
+    let flat = DirResult { one: run(200e3), four: run(210e3) };
+    let profile = Profile {
+        measured_at: 1_780_000_000,
+        version: "0.4.0".into(),
+        net: NetProfile { up: flat, down: flat },
+        cpu: CpuProfile { cores: 8, zstd_mbps: vec![(1, 500.0), (3, 250.0), (6, 90.0), (9, 50.0)] },
+    };
+    let store = dir.join("tuning.json");
+    Store::open(&store).put("127.0.0.1", &profile).unwrap();
+
+    let srv = TestServer::start(&root, |_| {});
+    assert!(srv.client_cfg().transfer.auto && srv.client_cfg().transfer.data_streams == 4);
+    let q = queue(&srv);
+    q.set_tuning_store(Some(store));
+    let id = q.add(push_spec(&src, ""));
+    assert_eq!(wait_until(&q, id, 15, |j| j.state.is_finished()).state, JobState::Done);
+    assert_eq!(q.stats(id).unwrap().streams, 2, "the stored measurement chose the streams");
+
+    q.set_tuning_store(None);
+    let id = q.add(push_spec(&src, "again"));
+    assert_eq!(wait_until(&q, id, 15, |j| j.state.is_finished()).state, JobState::Done);
+    assert_eq!(q.stats(id).unwrap().streams, 4, "no store: the defaults");
 }
 
 #[test]

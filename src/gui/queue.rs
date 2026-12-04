@@ -200,6 +200,8 @@ struct State {
     /// Hosts with a running worker thread.
     workers: HashSet<String>,
     finished: Vec<Finished>,
+    /// Kept until the graph takes its next sample, even if the user clears the queue.
+    final_counters: Vec<(u64, bool, crate::telemetry::Snapshot)>,
     finish_seq: u64,
     closing: bool,
     next_batch: u64,
@@ -227,6 +229,7 @@ impl State {
         self.rev += 1;
         let Some(r) = self.jobs.iter_mut().find(|r| r.id == id) else { return };
         r.state = state.clone();
+        self.final_counters.push((id, r.spec.dir == Direction::Push, r.stats.snapshot()));
         self.finish_seq += 1;
         self.finished.push(Finished { seq: self.finish_seq, id, spec: r.spec.clone(), state });
     }
@@ -238,6 +241,8 @@ struct Inner {
     state: Mutex<State>,
     ask_tx: Sender<ConflictAsk>,
     ask_rx: Receiver<ConflictAsk>,
+    /// The measurement store automatic mode reads ([`Queue::set_tuning_store`]).
+    tuning_store: Mutex<PathBuf>,
 }
 
 impl Inner {
@@ -280,6 +285,12 @@ fn worker(inner: Arc<Inner>, host: String) {
     }
 }
 
+/// A store path that names no file: `client::Options.tuning_store = None` would read the
+/// user's real store, which a queue without one (tests) must not.
+fn no_store() -> PathBuf {
+    std::env::temp_dir().join("tailpipe-no-tuning-store").join("none.json")
+}
+
 fn run_job(inner: &Arc<Inner>, id: u64) {
     let (spec, stats, abort) = {
         let mut st = inner.lock();
@@ -320,6 +331,8 @@ fn run_job(inner: &Arc<Inner>, id: u64) {
         abort: Some(abort.clone()),
         on_conflict: OnConflict::Ask(resolver),
         busy_retry: Some(BUSY_RETRY),
+        // Always a path: `None` would mean the default store even in tests.
+        tuning_store: Some(inner.tuning_store.lock().unwrap_or_else(|e| e.into_inner()).clone()),
         ..Default::default()
     };
     let local = spec.local.to_string_lossy().into_owned();
@@ -361,6 +374,7 @@ impl Queue {
             state: Mutex::new(State { next_id: 1, ..State::default() }),
             ask_tx,
             ask_rx,
+            tuning_store: Mutex::new(no_store()),
         };
         Queue { inner: Arc::new(inner) }
     }
@@ -481,6 +495,55 @@ impl Queue {
         st.snap.views.clone()
     }
 
+    /// Read measurements for automatic mode from `path` in jobs that start from now on; `None`
+    /// reads none (every host is unmeasured). A new queue reads none.
+    pub fn set_tuning_store(&self, path: Option<PathBuf>) {
+        *self.inner.tuning_store.lock().unwrap_or_else(|e| e.into_inner()) = path.unwrap_or_else(no_store);
+    }
+
+    /// Job `id`'s counters, finished or not (tests).
+    pub fn stats(&self, id: u64) -> Option<crate::telemetry::Snapshot> {
+        let mut st = self.inner.lock();
+        st.rec(id).map(|r| r.stats.snapshot())
+    }
+
+    /// The counters of every job that is connecting or running, for the 전송 현황 window.
+    pub fn live_stats(&self) -> Vec<(u64, JobSpec, crate::telemetry::Snapshot)> {
+        Self::live_counters(&self.inner.lock())
+    }
+
+    fn live_counters(st: &State) -> Vec<(u64, JobSpec, crate::telemetry::Snapshot)> {
+        st.jobs
+            .iter()
+            .filter(|r| matches!(r.state, JobState::Connecting | JobState::Running))
+            .map(|r| (r.id, r.spec.clone(), r.stats.snapshot()))
+            .collect()
+    }
+
+    pub(super) fn has_final_counters(&self) -> bool {
+        !self.inner.lock().final_counters.is_empty()
+    }
+
+    /// Read final and live counters under the same lock, so a completion cannot be skipped
+    /// between the two reads or counted twice.
+    pub fn sample_history(
+        &self,
+        history: &mut super::history::History,
+        now: Instant,
+    ) -> Vec<(u64, JobSpec, crate::telemetry::Snapshot)> {
+        let mut st = self.inner.lock();
+        let live = Self::live_counters(&st);
+        history.start_clock(now);
+        if !history.due(now) {
+            return live;
+        }
+        let mut feed = std::mem::take(&mut st.final_counters);
+        drop(st);
+        feed.extend(live.iter().map(|(id, spec, stats)| (*id, spec.dir == Direction::Push, *stats)));
+        history.update(now, &feed);
+        live
+    }
+
     /// Jobs waiting for a same-name answer.
     pub fn waiting_for_answer(&self) -> HashSet<u64> {
         let st = self.inner.lock();
@@ -587,10 +650,15 @@ mod tests {
         let stats = st.jobs[0].stats.clone();
         drop(st);
         assert_eq!(q.jobs()[0].state, JobState::Connecting);
+        stats.data_bytes.store(42, std::sync::atomic::Ordering::Relaxed);
+        let live = q.live_stats();
+        assert_eq!(live.len(), 1);
+        assert_eq!((live[0].0, live[0].2.data_bytes), (1, 42));
         stats.files_total.store(3, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(q.jobs()[0].state, JobState::Running, "progress is read again without a change");
         q.inner.lock().finish(1, JobState::Done);
         assert_eq!(q.jobs()[0].state, JobState::Done);
+        assert!(q.live_stats().is_empty(), "a finished job is not live");
         assert_eq!(q.waiting_for_answer().len(), 0);
     }
 }

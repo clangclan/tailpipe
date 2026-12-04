@@ -37,7 +37,7 @@ use crate::proto::{
 use crate::rangeset::RangeSet;
 use crate::records::{Record, RecordIter};
 use crate::session::{CKPT_INTERVAL, CKPT_MIN_SIZE, Params, Summary, peer_failed, spawn_in};
-use crate::telemetry::{Printer, Stats};
+use crate::telemetry::{MAX_STREAMS, Printer, Stats, TcpTracker};
 
 #[path = "receiver_fs.rs"]
 mod storage;
@@ -47,6 +47,8 @@ type Directory = ReceiveDirectory;
 
 const VERIFY_QUEUE: usize = 24;
 const DISK_QUEUE: usize = 32;
+/// Block payloads are read from the socket in pieces of at most this many bytes.
+const IO_SLICE: usize = 256 << 10;
 /// Give up on the session after this many failed file writes (e.g. disk full).
 const MAX_IO_ERRORS: u64 = 32;
 const CKPT_MAGIC: &[u8; 8] = b"TSFTCKP1";
@@ -82,7 +84,8 @@ struct St {
 }
 
 struct Active {
-    file: File,
+    /// Taken for commit so the publishing rename runs after the part is closed.
+    file: Option<File>,
     /// These stay open until after the part has been committed or cleaned up.
     _claim: Claim,
     _dir: Arc<Directory>,
@@ -93,6 +96,12 @@ struct Active {
     hasher: Xxh3,
     expect: Option<u64>,
     last_ckpt: u64,
+}
+
+impl Active {
+    fn file(&self) -> &File {
+        self.file.as_ref().expect("open part")
+    }
 }
 
 #[derive(Default)]
@@ -122,6 +131,9 @@ struct Shared<'a> {
     finished: AtomicBool,
     /// The current socket of each data stream (a reconnect replaces the broken one).
     socks: Mutex<HashMap<u8, TcpStream>>,
+    /// OS TCP counters of each data stream: the socket generation that may report (bumped
+    /// when a reconnect replaces the socket) and the tracker that keeps the totals.
+    trackers: [Mutex<(u64, TcpTracker)>; MAX_STREAMS],
     ab: Abort,
     stale_temps: Mutex<StaleTemps>,
 }
@@ -171,6 +183,8 @@ pub(crate) fn run_at(
 ) -> Result<Summary> {
     let started = Instant::now();
     let stats = p.stats.clone();
+    stats.streams.store(p.streams as u64, Ordering::Relaxed);
+    stats.slab.store(p.slab as u64, Ordering::Relaxed);
     let mut sh = Shared {
         base,
         slots: Vec::new(),
@@ -185,6 +199,7 @@ pub(crate) fn run_at(
         io_errors: AtomicU64::new(0),
         finished: AtomicBool::new(false),
         socks: Mutex::new(HashMap::new()),
+        trackers: Default::default(),
         ab: ab.clone(),
         stale_temps: Mutex::default(),
     };
@@ -509,15 +524,17 @@ fn write_ckpt(path: &Path, e: &FileEntry, hwm: u64, expected: Option<Stamp>) -> 
     let ckpt = ckpt_path(path, e);
     let tmp = pathutil::ckpt_tmp_path(path, &e.rel_path, e.size, e.mtime_ns);
     storage::remove_temp(&tmp)?;
-    {
+    let result = (|| {
         let mut file = storage::open_temp(&tmp, true, true)?;
         file.write_all(&d)?;
         file.sync_data()?;
+        let expected = Stamp::read(&ckpt)?;
+        storage::commit(&tmp, file, &ckpt, expected, false)
+    })();
+    if result.is_err() {
+        let _ = storage::remove_temp(&tmp);
     }
-    if storage::metadata(&ckpt)?.is_some_and(|m| !m.is_file()) {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "checkpoint is not a regular file"));
-    }
-    fsio::replace_file(&tmp, &ckpt)
+    result
 }
 
 impl Shared<'_> {
@@ -608,7 +625,7 @@ impl Shared<'_> {
         }
         let file = storage::open_temp(&part, true, resume == 0)?;
         let a = st.active.insert(Box::new(Active {
-            file,
+            file: Some(file),
             _claim: claim,
             _dir: dir,
             path,
@@ -619,12 +636,12 @@ impl Shared<'_> {
             last_ckpt: resume,
         }));
         // Also on resume: a longer part file must not commit with trailing bytes.
-        a.file.set_len(slot.e.size)?;
+        a.file().set_len(slot.e.size)?;
         if resume > 0 {
             let mut pos = 0;
             while pos < resume {
                 let n = ((resume - pos) as usize).min(scratch.len());
-                fsio::read_exact_at(&a.file, &mut scratch[..n], pos)?;
+                fsio::read_exact_at(a.file(), &mut scratch[..n], pos)?;
                 a.hasher.update(&scratch[..n]);
                 pos += n as u64;
             }
@@ -715,7 +732,7 @@ impl Shared<'_> {
         }
         let Some(a) = st.active.as_mut() else { return Ok(()) };
         // The slot lock keeps writes, hash advancement, and the final rename ordered.
-        if let Err(e) = fsio::write_all_at(&a.file, data, off) {
+        if let Err(e) = fsio::write_all_at(a.file(), data, off) {
             return self.io_failure(slot, &mut st, "write", e);
         }
         Stats::add(&self.stats.data_bytes, data.len() as u64);
@@ -739,7 +756,12 @@ impl Shared<'_> {
         if slot.e.size < CKPT_MIN_SIZE || !due {
             return Ok(());
         }
-        a.file.sync_data()?;
+        if let Some(file) = &a.file {
+            file.sync_data()?;
+        } else {
+            // A failed commit already closed the part and synced it for this checkpoint.
+            storage::open_temp(&slot.part(&a.path), false, false)?;
+        }
         write_ckpt(&a.path, &slot.e, a.hashed, slot.expected)?;
         a.last_ckpt = a.hashed;
         Ok(())
@@ -764,7 +786,7 @@ impl Shared<'_> {
 
     /// Verify the whole-file hash and atomically move the part file into place.
     fn finalize(&self, slot: &Slot, st: &mut St) -> Result<()> {
-        let a = st.active.as_ref().expect("active file");
+        let a = st.active.as_mut().expect("active file");
         let got = a.hasher.digest();
         let expect = a.expect.unwrap_or_default();
         if got != expect {
@@ -773,11 +795,12 @@ impl Shared<'_> {
         }
         let r = (|| -> io::Result<()> {
             let times = std::fs::FileTimes::new().set_modified(fsio::ns_to_system_time(slot.e.mtime_ns));
-            a.file.set_times(times)?;
+            a.file().set_times(times)?;
             if slot.e.size >= CKPT_MIN_SIZE {
-                a.file.sync_data()?;
+                a.file().sync_data()?;
             }
-            storage::commit(&slot.part(&a.path), &a.file, &a.path, slot.expected, slot.e.attr & attr::READONLY != 0)
+            let file = a.file.take().expect("open part");
+            storage::commit(&slot.part(&a.path), file, &a.path, slot.expected, slot.e.attr & attr::READONLY != 0)
         })();
         if let Err(e) = r {
             return self.io_failure(slot, st, "commit", e);
@@ -810,8 +833,12 @@ impl Shared<'_> {
     }
 
     /// Remember `s` as stream `idx`'s socket; the one it replaces (a broken stream the sender
-    /// reconnected) is shut down and closed.
-    fn add_sock(&self, idx: u8, s: &TcpStream) {
+    /// reconnected) is shut down and closed. Returns the socket's tracker generation, for
+    /// [`Shared::sample`].
+    fn add_sock(&self, idx: u8, s: &TcpStream) -> u64 {
+        let mut t = self.trackers[idx as usize % MAX_STREAMS].lock().unwrap();
+        t.0 += 1;
+        let generation = t.0;
         if let Ok(c) = s.try_clone() {
             // Check under the lock, so that `shutdown_socks` cannot run between the check
             // and the insert and miss this socket.
@@ -820,8 +847,20 @@ impl Shared<'_> {
                 crate::net::shutdown_now(&c);
             }
             if let Some(old) = v.insert(idx, c) {
+                // Keep what the old connection counted before it goes away.
+                t.1.sample(&old, &self.stats, idx, true);
+                t.1.reconnected();
                 crate::net::shutdown_now(&old);
             }
+        }
+        generation
+    }
+
+    /// Update stream `idx`'s TCP counters from `s`, unless a newer socket replaced it.
+    fn sample(&self, idx: u8, generation: u64, s: &TcpStream, force: bool) {
+        let mut t = self.trackers[idx as usize % MAX_STREAMS].lock().unwrap();
+        if t.0 == generation {
+            t.1.sample(s, &self.stats, idx, force);
         }
     }
 
@@ -846,7 +885,7 @@ fn advance_hash(a: &mut Active, off: u64, data: &[u8], scratch: &mut [u8]) -> io
         } else {
             let lim = if off > pos && off < c { off } else { c };
             let n = ((lim - pos) as usize).min(scratch.len());
-            fsio::read_exact_at(&a.file, &mut scratch[..n], pos)?;
+            fsio::read_exact_at(a.file(), &mut scratch[..n], pos)?;
             a.hasher.update(&scratch[..n]);
             pos += n as u64;
         }
@@ -875,10 +914,10 @@ fn data_phase(ctrl: &Control, sh: &Shared, conns: RecvConns) -> Result<()> {
                             recv(ab.rx()) -> _ => None,
                         };
                         let Some((idx, sock)) = next else { return Ok(()) };
-                        sh.add_sock(idx, &sock);
+                        let generation = sh.add_sock(idx, &sock);
                         let tx = tx.clone();
                         spawn_in(s, ab, format!("rx-stream-{idx}"), move || {
-                            if let End::Broken(why) = read_stream(sh, sock, &tx)?
+                            if let End::Broken(why) = read_stream(sh, idx, generation, sock, &tx)?
                                 && !sh.finished.load(Ordering::SeqCst)
                                 && !sh.ab.is_set()
                             {
@@ -933,8 +972,8 @@ fn dial_stream(sh: &Shared, d: &Dialer, idx: u8, tx: &Sender<Block>) -> Result<(
             return Ok(());
         }
         let sock = d.dial_retry(idx)?;
-        sh.add_sock(idx, &sock);
-        match read_stream(sh, sock, tx)? {
+        let generation = sh.add_sock(idx, &sock);
+        match read_stream(sh, idx, generation, sock, tx)? {
             End::Eos => return Ok(()),
             End::Broken(why) => {
                 if sh.finished.load(Ordering::SeqCst) || sh.ab.is_set() {
@@ -946,7 +985,7 @@ fn dial_stream(sh: &Shared, d: &Dialer, idx: u8, tx: &Sender<Block>) -> Result<(
     }
 }
 
-fn read_stream(sh: &Shared, mut sock: TcpStream, tx: &Sender<Block>) -> Result<End> {
+fn read_stream(sh: &Shared, idx: u8, generation: u64, mut sock: TcpStream, tx: &Sender<Block>) -> Result<End> {
     let max_raw = sh.p.slab;
     let max_payload = sh.pool.buf_len();
     loop {
@@ -959,6 +998,7 @@ fn read_stream(sh: &Shared, mut sock: TcpStream, tx: &Sender<Block>) -> Result<E
             Err(e) => return Ok(End::Broken(format!("{e:#}"))),
         };
         if hdr.flags & bflag::END_OF_STREAM != 0 {
+            sh.sample(idx, generation, &sock, true);
             return Ok(End::Eos);
         }
         let (raw, payload) = (hdr.raw_len as usize, hdr.payload_len as usize);
@@ -967,13 +1007,25 @@ fn read_stream(sh: &Shared, mut sock: TcpStream, tx: &Sender<Block>) -> Result<E
             return Ok(End::Broken(format!("invalid block header (raw {raw}, payload {payload})")));
         }
         let mut buf = sh.pool.acquire(&sh.ab)?;
-        if let Err(e) = sock.read_exact(&mut buf[..payload]) {
-            sh.pool.release(buf);
-            return Ok(End::Broken(e.to_string()));
+        // Every block on the wire, resends included, counted per piece read (the header with
+        // the first one); the per-block counters follow once a block passes verification for
+        // the first time (verify_worker).
+        let mut got = 0;
+        let mut extra = BLOCK_HDR_LEN;
+        loop {
+            let n = (payload - got).min(IO_SLICE);
+            if let Err(e) = sock.read_exact(&mut buf[got..got + n]) {
+                sh.pool.release(buf);
+                return Ok(End::Broken(e.to_string()));
+            }
+            got += n;
+            Stats::add(&sh.stats.wire_bytes, (extra + n) as u64);
+            extra = 0;
+            sh.sample(idx, generation, &sock, false);
+            if got == payload {
+                break;
+            }
         }
-        // Every block on the wire, resends included; the per-block counters follow once a
-        // block passes verification for the first time (verify_worker).
-        Stats::add(&sh.stats.wire_bytes, (BLOCK_HDR_LEN + payload) as u64);
         let mut b = Block::new(buf);
         b.len = payload;
         b.raw_len = raw;
@@ -1224,6 +1276,43 @@ mod tests {
         assert_eq!(c1.read(&mut b).unwrap(), 0, "the replaced socket is shut down");
     }
 
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn tcp_counters_survive_a_reconnect() {
+        let base = std::env::temp_dir();
+        let p = params();
+        let (sh, _rx) = shared(&base, &p, vec![]);
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let pair = || {
+            let c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+            (c, l.accept().unwrap().0)
+        };
+        const N: usize = 1 << 20;
+        let mut buf = vec![0u8; N];
+        let bytes_in = || Stats::get(&sh.stats.net[0].bytes_in);
+
+        let (mut c1, mut s1) = pair();
+        let g1 = sh.add_sock(0, &s1);
+        c1.write_all(&buf).unwrap();
+        s1.read_exact(&mut buf).unwrap();
+        sh.sample(0, g1, &s1, true);
+        let first = bytes_in();
+        assert!(first >= N as u64, "first connection counted {first}");
+
+        let (mut c2, mut s2) = pair();
+        let g2 = sh.add_sock(0, &s2);
+        assert!(g2 > g1);
+        // The old socket's reader may still report: it must not overwrite the new totals.
+        sh.sample(0, g1, &s1, true);
+        c2.write_all(&buf).unwrap();
+        s2.read_exact(&mut buf).unwrap();
+        sh.sample(0, g2, &s2, true);
+        let second = bytes_in();
+        assert!(second >= first + N as u64, "totals carried across the reconnect: {first} -> {second}");
+        sh.sample(0, g1, &s1, true);
+        assert_eq!(bytes_in(), second, "a replaced socket's samples are ignored");
+    }
+
     #[test]
     fn temp_file_names_are_rejected() {
         let base = Directory::root(&std::env::temp_dir()).unwrap();
@@ -1249,6 +1338,7 @@ mod tests {
             slab: 1 << 20,
             streams: 1,
             zstd_level: 3,
+            adaptive_zstd: None,
             t: crate::config::TransferConfig::default(),
             ui: crate::telemetry::Ui::Quiet,
             label: "test".into(),
@@ -1272,6 +1362,7 @@ mod tests {
             io_errors: AtomicU64::new(0),
             finished: AtomicBool::new(false),
             socks: Mutex::new(HashMap::new()),
+            trackers: Default::default(),
             ab: Abort::new(),
             stale_temps: Mutex::default(),
         };

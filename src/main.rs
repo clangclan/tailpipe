@@ -18,6 +18,17 @@ fn main() {
             }
         }
         Some("admin") => std::process::exit(install::admin_main(&args[2..])),
+        Some("restart-after") => {
+            let pair = args.get(2).and_then(|s| s.parse().ok()).zip(args.get(3).and_then(|s| s.parse().ok()));
+            let Some((pid, created)) = pair else { std::process::exit(2) };
+            if let Err(e) = gui::updater::restart_after(pid, created) {
+                install::show_message(
+                    "Tailpipe",
+                    &format!("새 Tailpipe를 열지 못했습니다. 직접 다시 열어 주세요.\n\n{e:#}"),
+                );
+                std::process::exit(1);
+            }
+        }
         _ => {
             if let Err(e) = gui::run(flag("--config")) {
                 install::show_message("Tailpipe", &format!("창을 열 수 없습니다.\n\n{e:#}"));

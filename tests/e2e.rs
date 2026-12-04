@@ -329,6 +329,7 @@ fn resumes_an_interrupted_pull() {
     assert_eq!(sum.data_bytes, size as u64 - hwm);
     assert_same_tree(&root, &back);
     assert!(!has_partial_files(&back));
+    assert_eq!(std::fs::read_dir(&back).unwrap().count(), 1, "resume should also clean up the destination lock");
     drop(srv);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -347,6 +348,27 @@ fn caller_sees_progress_through_shared_stats() {
     assert_eq!(Stats::get(&stats.data_bytes), 8 * MIB as u64);
     assert_eq!(Stats::get(&stats.total_data_bytes), 8 * MIB as u64);
     assert_eq!(Stats::get(&stats.files_total), 1);
+}
+
+#[test]
+fn push_reports_tcp_and_wire_bytes() {
+    let dir = scratch("tcp-wire");
+    let root = dir.join("root");
+    let src = dir.join("src");
+    write(&src.join("random.bin"), &random(32, 32 * MIB));
+    let srv = TestServer::start(&root, |_| {});
+    let stats = Arc::new(Stats::default());
+    let opts = Options { stats: Some(stats.clone()), streams: Some(3), slab_mib: Some(2), ..quiet() };
+    let s = push(&srv, &slash(&src), "", &opts).unwrap();
+    assert_eq!(s.files_transferred, 1);
+    let snap = stats.snapshot();
+    assert!(snap.wire_bytes >= 32 * MIB as u64, "wire bytes {}", snap.wire_bytes);
+    if cfg!(windows) {
+        assert!(snap.net_known, "no TCP counters reported");
+        assert!(snap.tcp_out >= 32 * MIB as u64, "tcp out {}", snap.tcp_out);
+    }
+    assert_eq!(snap.streams, 3);
+    assert_eq!(snap.slab, 2 * MIB as u64);
 }
 
 #[test]
@@ -681,4 +703,219 @@ fn overwrite_policy_is_the_library_default() {
     push(&srv, &slash(&src), "", &quiet()).expect("push");
     assert_eq!(read_text(&dst.join("a.txt")), "new-a!");
     assert_eq!(read_text(&dst.join("b.txt")), "new-b!");
+}
+
+/// A measurement store holding `up`/`down` (1-stream and 4-stream rates) for the loopback host.
+fn tuning_store(dir: &Path, up: (f64, f64), down: (f64, f64)) -> PathBuf {
+    use tailpipe::bench::{DirResult, NetProfile, RunResult};
+    use tailpipe::tune::{CpuProfile, Profile, Store};
+    let run = |bps: f64| RunResult { bytes_per_sec: bps, rtt_ms: 1.0, retrans_pct: None };
+    let d = |(one, four): (f64, f64)| DirResult { one: run(one), four: run(four) };
+    let path = dir.join("tuning.json");
+    let profile = Profile {
+        measured_at: 1_780_000_000,
+        version: "0.4.0".into(),
+        net: NetProfile { up: d(up), down: d(down) },
+        cpu: CpuProfile { cores: 8, zstd_mbps: vec![(1, 500.0), (3, 250.0), (6, 90.0), (9, 50.0)] },
+    };
+    Store::open(&path).put("127.0.0.1", &profile).unwrap();
+    path
+}
+
+#[test]
+fn auto_push_uses_the_stored_measurement() {
+    let dir = scratch("auto-push");
+    let (src, root, back) = (dir.join("src"), dir.join("root"), dir.join("back"));
+    write(&src.join("notes.txt"), &text(7, 3 * MIB));
+    write_big(&src.join("random.bin"), 8, 5 * MIB + 3);
+    // Upload: 200 kB/s that does not scale (-> 2 streams, 1 MiB slabs). Download: 15 MB/s
+    // with 1 stream, 30 MB/s with 4 (-> 4 streams, 8 MiB slabs).
+    let store = tuning_store(&dir, (200e3, 210e3), (15e6, 30e6));
+    let srv = TestServer::start(&root, |_| {});
+    let stats = Arc::new(Stats::default());
+    let opts = Options { stats: Some(stats.clone()), tuning_store: Some(store.clone()), ..quiet() };
+    let s =
+        client::push(&srv.client_cfg(), &slash(&src), "localhost", "", &opts).expect("auto push through a host name");
+    assert!(s.ok(), "{:?}", s.failures);
+    assert_same_tree(&src, &root);
+    let snap = stats.snapshot();
+    assert_eq!((snap.streams, snap.slab), (2, 1 << 20));
+    // Adaptive zstd starts at the chosen level (9 for this CPU and link) and stays in 1..=9.
+    assert!((1..=9).contains(&snap.zstd_level), "zstd level {}", snap.zstd_level);
+
+    // A pull from the same host uses the download measurement and asks the server to adapt.
+    let stats = Arc::new(Stats::default());
+    let opts = Options { stats: Some(stats.clone()), tuning_store: Some(store), ..quiet() };
+    let s = pull(&srv, "", &back.to_string_lossy(), &opts).expect("auto pull");
+    assert!(s.ok(), "{:?}", s.failures);
+    assert_same_tree(&src, &back);
+    let snap = stats.snapshot();
+    assert_eq!((snap.streams, snap.slab), (4, 8 << 20));
+}
+
+#[test]
+fn manual_mode_keeps_config_values() {
+    let dir = scratch("manual-mode");
+    let (src, root) = (dir.join("src"), dir.join("root"));
+    write(&src.join("notes.txt"), &text(9, 3 * MIB));
+    let store = tuning_store(&dir, (200e3, 210e3), (200e3, 210e3));
+    let srv = TestServer::start(&root, |_| {});
+    let mut cfg = srv.client_cfg();
+    cfg.transfer.auto = false;
+    cfg.transfer.slab_size_mib = 2;
+    cfg.transfer.data_streams = 3;
+    cfg.transfer.zstd_level = 4;
+    let stats = Arc::new(Stats::default());
+    let opts = Options { stats: Some(stats.clone()), tuning_store: Some(store), ..quiet() };
+    let s = client::push(&cfg, &slash(&src), "127.0.0.1", "", &opts).expect("manual push");
+    assert!(s.ok(), "{:?}", s.failures);
+    assert_same_tree(&src, &root);
+    let snap = stats.snapshot();
+    assert_eq!((snap.streams, snap.slab, snap.zstd_level), (3, 2 << 20, 4));
+}
+
+#[test]
+fn server_negotiates_a_slab_that_keeps_its_pool_within_budget() {
+    let dir = scratch("auto-slab-budget");
+    let (src, root) = (dir.join("src"), dir.join("root"));
+    write_big(&src.join("data.bin"), 16, 15 * MIB);
+    let srv = TestServer::start(&root, |c| c.transfer.memory_budget_mib = 64);
+    let stats = Arc::new(Stats::default());
+    let opts = Options {
+        slab_mib: Some(16),
+        stats: Some(stats.clone()),
+        tuning_store: Some(dir.join("tuning.json")),
+        ..quiet()
+    };
+    let s = push(&srv, &slash(&src), "", &opts).expect("push with a negotiated slab");
+    assert!(s.ok(), "{:?}", s.failures);
+    assert_eq!(stats.snapshot().slab, 7 << 20);
+    assert_same_tree(&src, &root);
+}
+
+/// A TCP proxy in front of `upstream`: bytes towards the server are paced to `rate` bytes per
+/// second per connection, everything else is forwarded as is. Its client-facing sockets have
+/// a small receive buffer, so the sender's kernel really waits for the pacing (and the
+/// sender's own send buffer holds the backlog, as on a slow link). Returns the proxy address.
+#[cfg(any(windows, target_os = "linux"))]
+fn throttling_proxy(upstream: std::net::SocketAddr, rate: u64) -> std::net::SocketAddr {
+    use std::io::Write;
+    use std::net::{Shutdown, TcpListener, TcpStream};
+    use std::time::Instant;
+
+    let sock = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+    sock.set_recv_buffer_size(16 << 10).unwrap();
+    sock.bind(&"127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap().into()).unwrap();
+    sock.listen(16).unwrap();
+    let listener: TcpListener = sock.into();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for down in listener.incoming() {
+            let Ok(down) = down else { return };
+            let _ = socket2::SockRef::from(&down).set_recv_buffer_size(16 << 10);
+            let Ok(up) = TcpStream::connect(upstream) else { continue };
+            let _ = (down.set_nodelay(true), up.set_nodelay(true));
+            let (mut d_rd, mut d_wr) = (down.try_clone().unwrap(), down);
+            let (mut u_rd, mut u_wr) = (up.try_clone().unwrap(), up);
+            // Towards the server: paced.
+            std::thread::spawn(move || {
+                let start = Instant::now();
+                let mut sent = 0u64;
+                let mut buf = vec![0u8; 4096];
+                loop {
+                    let due = Duration::from_secs_f64(sent as f64 / rate as f64);
+                    if let Some(wait) = due.checked_sub(start.elapsed()) {
+                        std::thread::sleep(wait);
+                    }
+                    match d_rd.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if u_wr.write_all(&buf[..n]).is_err() {
+                                break;
+                            }
+                            sent += n as u64;
+                        }
+                    }
+                }
+                let _ = u_wr.shutdown(Shutdown::Write);
+                let _ = d_rd.shutdown(Shutdown::Read);
+            });
+            // Towards the client: as fast as it comes.
+            std::thread::spawn(move || {
+                let _ = std::io::copy(&mut u_rd, &mut d_wr);
+                let _ = d_wr.shutdown(Shutdown::Write);
+            });
+        }
+    });
+    addr
+}
+
+/// The tail of a slow push: the last block sits in the socket buffers for longer than the
+/// stall timeout with no new application writes. The peer's acknowledgements still move, so
+/// it is not a stall and nothing may be resent.
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn slow_tail_is_not_a_stall() {
+    let dir = scratch("slow-tail");
+    let (src, root) = (dir.join("src"), dir.join("root"));
+    write(&src.join("random.bin"), &random(41, MIB));
+    let srv = TestServer::start(&root, |_| {});
+    let proxy = throttling_proxy(srv.addr, 128 << 10);
+    let mut cfg = srv.client_cfg();
+    cfg.port = proxy.port();
+    cfg.transfer.auto = false;
+    cfg.transfer.debug_stall_timeout_ms = Some(3000);
+    let stats = Arc::new(Stats::default());
+    let ab = Abort::new();
+    // A resend loop never finishes: give up after 25 s so the test fails instead of hanging.
+    let (done_tx, done_rx) = crossbeam_channel::bounded::<()>(1);
+    let watchdog = {
+        let ab = ab.clone();
+        std::thread::spawn(move || {
+            if done_rx.recv_timeout(Duration::from_secs(25)).is_err() {
+                ab.trigger("watchdog: the slow push did not finish in 25 s");
+            }
+        })
+    };
+    let opts = Options { stats: Some(stats.clone()), abort: Some(ab), streams: Some(1), slab_mib: Some(1), ..quiet() };
+    let r = client::push(&cfg, &slash(&src), "127.0.0.1", "", &opts);
+    let _ = done_tx.send(());
+    watchdog.join().unwrap();
+    let s = r.expect("slow push");
+    assert!(s.ok(), "{:?}", s.failures);
+    assert_same_file(&src.join("random.bin"), &root.join("random.bin"));
+    assert_eq!(Stats::get(&stats.retransmits), 0, "blocks were resent");
+    drop(srv);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The sender's last TCP sample is taken once everything is acknowledged, so the OS byte
+/// counter covers every byte the application wrote (no tail still in the socket buffers).
+#[cfg(windows)]
+#[test]
+fn final_tcp_sample_covers_all_written_bytes() {
+    let dir = scratch("final-sample");
+    let (src, root) = (dir.join("src"), dir.join("root"));
+    write(&src.join("random.bin"), &random(43, 12 * MIB));
+    let srv = TestServer::start(&root, |_| {});
+    let proxy = throttling_proxy(srv.addr, 8 << 20);
+    let mut cfg = srv.client_cfg();
+    cfg.port = proxy.port();
+    cfg.transfer.auto = false;
+    let stats = Arc::new(Stats::default());
+    let opts = Options { stats: Some(stats.clone()), streams: Some(2), slab_mib: Some(1), ..quiet() };
+    let s = client::push(&cfg, &slash(&src), "127.0.0.1", "", &opts).expect("push");
+    assert!(s.ok(), "{:?}", s.failures);
+    let snap = stats.snapshot();
+    assert!(snap.net_known, "no TCP counters reported");
+    // Slack: the end-of-stream headers written right before the last sample.
+    let slack = 4096;
+    assert!(
+        snap.tcp_out + slack >= snap.wire_bytes,
+        "tcp out {} < wire bytes {} (data still draining at the last sample)",
+        snap.tcp_out,
+        snap.wire_bytes
+    );
+    drop(srv);
+    let _ = std::fs::remove_dir_all(&dir);
 }

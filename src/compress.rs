@@ -63,6 +63,11 @@ impl Compressor {
         })
     }
 
+    /// Change the zstd level for the following blocks (adaptive zstd).
+    pub fn set_level(&mut self, level: i32) -> Result<()> {
+        self.main.set_compression_level(level).context("set zstd level")
+    }
+
     /// Decide and (maybe) compress `buf[..raw_len]`. When compressed, `buf` is swapped with
     /// the internal output buffer and the compressed length is returned; otherwise `buf` is
     /// untouched and `raw_len` is returned.
@@ -167,6 +172,28 @@ mod tests {
 
         let (dec, _) = c.process(&mut buf, slab, true).unwrap();
         assert_eq!(dec, Decision::BypassExtension);
+    }
+
+    #[test]
+    fn set_level_changes_the_output_and_still_decodes() {
+        let slab = 1 << 20;
+        let bl = buf_len_for(slab);
+        let text: Vec<u8> = (0..slab).map(|i| b"abcdefgh ijk lmnop 0123\n"[(i * i / 7) % 24]).collect();
+        let mut c = Compressor::new(1, bl).unwrap();
+        let mut d = Decompressor::new(bl).unwrap();
+        let mut sizes = Vec::new();
+        for level in [1, 9, 1] {
+            c.set_level(level).unwrap();
+            let mut buf = new_buf(bl);
+            buf[..slab].copy_from_slice(&text);
+            let (dec, n) = c.process(&mut buf, slab, false).unwrap();
+            assert_eq!(dec, Decision::Compressed);
+            d.process(&mut buf, n, slab).unwrap();
+            assert_eq!(&buf[..slab], &text[..]);
+            sizes.push(n);
+        }
+        assert!(sizes[1] < sizes[0], "level 9 should compress better: {sizes:?}");
+        assert_eq!(sizes[0], sizes[2], "back at level 1: {sizes:?}");
     }
 
     #[test]

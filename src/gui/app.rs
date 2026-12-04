@@ -16,16 +16,20 @@ use egui_phosphor::regular as icon;
 use super::conflict_dialog::ConflictDialog;
 use super::devices_panel::{Choice, DeviceList, Peer};
 use super::explorer::FileTable;
-use super::loader::Loader;
+use super::history::History;
+use super::loader::{Event, Loaded, Loader};
+use super::measure::Measurer;
 use super::paint;
 use super::queue::{ConflictAsk, Direction, JobSpec, JobState, JobView, Queue};
 use super::queue_panel::{self, JobAction};
 use super::settings::{Mode, SettingsPanel, SvcState, probe_service};
 use super::source::{LocalSource, RemoteSource, RootKind, Source, local_roots};
+use super::status_window::{self, CpuMeter};
 use super::theme::{self, Palette};
 use super::tree::{LoadReq, Mods, NodeIcon, NodePath, PathStyle, RootSpec, TreeModel};
 use super::updater::{Outcome, Updater};
 use crate::config::Config;
+use crate::tune::StoreFile;
 
 pub(super) const LOCAL_TREE: u32 = 1;
 pub(super) const LOCAL_TREE_ID: &str = "local-tree";
@@ -82,6 +86,16 @@ pub type FileDialog = Arc<dyn Fn() -> Vec<PathBuf> + Send + Sync>;
 /// The single root of a peer's tree.
 pub fn share_root() -> RootSpec {
     RootSpec { label: "공유 폴더".into(), path: String::new(), icon: NodeIcon::Share, style: PathStyle::Posix }
+}
+
+/// Hand a loader result to the tree it belongs to.
+fn tree_event(t: &mut TreeModel, l: Loaded) {
+    let (node, g) = (l.key.node, l.key.generation);
+    match l.event {
+        Event::Listed { result, sized } => t.apply_listing(node, g, result, sized),
+        Event::Size { name, size } => t.apply_size(node, g, &name, size),
+        Event::SizesEnd => t.sizes_end(node, g),
+    }
 }
 
 /// Makes the listing source for a peer (tests pass a fake).
@@ -213,6 +227,19 @@ pub struct App {
     file_dialog: Option<FileDialog>,
     /// The top bar's update button (idle unless offered).
     updater: Updater,
+    /// What the 전송 현황 window draws; sampled every frame, open or not.
+    pub(super) history: History,
+    /// The 전송 현황 window is open.
+    pub(super) status_open: bool,
+    /// The live jobs as of the last sample.
+    status_rows: Vec<status_window::JobRow>,
+    cpu: CpuMeter,
+    /// The settings panel's 측정 button.
+    pub(super) measurer: Measurer,
+    /// Where measurements are kept (`None`: nowhere, tests).
+    pub(super) tuning_store: Option<PathBuf>,
+    /// The stored measurements, by host.
+    pub(super) profiles: StoreFile,
 }
 
 impl App {
@@ -236,6 +263,7 @@ impl App {
         };
         let mut app = Self::with_parts(ctx, parts);
         app.config_error = config_error;
+        app.set_tuning_store(Some(crate::tune::Store::default_path()));
         app.roots_source = Some(local_root_specs);
         app.watch_drives();
         if let Some(s) = storage {
@@ -313,6 +341,13 @@ impl App {
             alive: Arc::new(()),
             file_dialog: None,
             updater: Updater::new(),
+            history: History::new(),
+            status_open: false,
+            status_rows: Vec::new(),
+            cpu: CpuMeter::default(),
+            measurer: Measurer::default(),
+            tuning_store: None,
+            profiles: StoreFile::default(),
         };
         if p.fetch_devices {
             app.refresh_devices();
@@ -408,8 +443,26 @@ impl App {
         self.remote_inflight = 0;
     }
 
-    /// Send the listings asked for during the frame.
+    /// Send the listings asked for during the frame, after stopping the walks of folders that
+    /// were collapsed. One batch: trees asking for the same folder now share one walk.
     pub(super) fn flush(&mut self) {
+        for (node, generation) in self.local.take_stopped() {
+            self.local_loader.stop(LOCAL_TREE, node, generation);
+        }
+        self.pending.extend(self.local.take_loads().into_iter().map(|q| (LOCAL_TREE, q)));
+        if let Some(r) = self.remote.as_mut() {
+            for (t, key) in [(&mut r.tree, r.tree_key), (&mut r.folders, r.folders_key)] {
+                for (node, generation) in t.take_stopped() {
+                    self.remote_loader.stop(key, node, generation);
+                }
+                self.pending.extend(t.take_loads().into_iter().map(|q| (key, q)));
+            }
+        }
+        if self.pending.is_empty() {
+            return;
+        }
+        self.local_loader.begin_batch();
+        self.remote_loader.begin_batch();
         for (k, r) in std::mem::take(&mut self.pending) {
             self.request(k, r);
         }
@@ -417,28 +470,39 @@ impl App {
 
     fn pump(&mut self) {
         for l in self.local_loader.poll() {
-            self.local_inflight = self.local_inflight.saturating_sub(1);
-            self.local.apply(l.key.node, l.key.generation, l.result);
+            if matches!(l.event, Event::Listed { .. }) {
+                self.local_inflight = self.local_inflight.saturating_sub(1);
+            }
+            tree_event(&mut self.local, l);
         }
         if let Some(roots) = self.roots_rx.try_iter().last() {
             self.local.set_roots(roots);
         }
         for l in self.remote_loader.poll() {
-            self.remote_inflight = self.remote_inflight.saturating_sub(1);
+            let listed = matches!(l.event, Event::Listed { .. });
+            if listed {
+                self.remote_inflight = self.remote_inflight.saturating_sub(1);
+            }
             let k = l.key;
             let Some(r) = self.remote.as_mut() else { continue };
             if k.tree == r.tree_key {
-                r.tree.apply(k.node, k.generation, l.result);
+                tree_event(&mut r.tree, l);
             } else if k.tree == r.folders_key {
-                r.folders.apply(k.node, k.generation, l.result);
+                tree_event(&mut r.folders, l);
                 // Mark the open folder once its row exists.
-                if r.folders.selected_one().is_none()
+                if listed
+                    && r.folders.selected_one().is_none()
                     && let Some(id) = r.folders.find(&r.table.path)
                 {
                     r.folders.select(id, Mods::default());
                 }
             } else if k.tree == r.table_key {
-                r.table.apply(k.generation, l.result);
+                let (t, g) = (&mut r.table, k.generation);
+                match l.event {
+                    Event::Listed { result, sized } => t.apply_listing(g, result, sized),
+                    Event::Size { name, size } => t.apply_size(g, &name, size),
+                    Event::SizesEnd => t.sizes_end(g),
+                }
             }
         }
         self.devices.poll();
@@ -494,7 +558,7 @@ impl App {
         }
         if r.table.path == path {
             let p = path.to_string();
-            self.browse(&p);
+            self.open_table(&p, true);
         }
     }
 
@@ -591,10 +655,17 @@ impl App {
 
     /// Open the peer folder `path` in the explorer's table.
     pub fn browse(&mut self, path: &str) {
+        self.open_table(path, false);
+    }
+
+    /// Open the peer folder `path` in the table; `fresh` reads it again rather than taking in a
+    /// walk of it that is still going (after a transfer, the refresh button).
+    pub(super) fn open_table(&mut self, path: &str, fresh: bool) {
         let Some(r) = self.remote.as_mut() else { return };
         self.next_gen += 1;
         r.table.open(path, self.next_gen);
-        self.pending.push((r.table_key, LoadReq { node: 0, generation: self.next_gen, path: path.to_string() }));
+        let req = LoadReq { node: 0, generation: self.next_gen, path: path.to_string(), fresh };
+        self.pending.push((r.table_key, req));
         match r.folders.find(path) {
             Some(id) => r.folders.select(id, Mods::default()),
             None => r.folders.clear_selection(),
@@ -716,6 +787,12 @@ impl App {
 
     /// Open the peer folder `path` in both peer trees (it must be visible) and wait.
     pub fn open_remote(&mut self, path: &str) {
+        self.open_remote_nowait(path);
+        self.settle();
+    }
+
+    /// Open the peer folder `path` in both peer trees (it must be visible); its listing arrives later.
+    pub fn open_remote_nowait(&mut self, path: &str) {
         if let Some(r) = self.remote.as_mut() {
             let Remote { tree, folders, tree_key, folders_key, .. } = r;
             for (t, key) in [(tree, *tree_key), (folders, *folders_key)] {
@@ -726,14 +803,18 @@ impl App {
                 }
             }
         }
-        self.settle();
+        self.flush();
     }
 
-    /// Wait (up to 5 s) until every requested listing has arrived and been applied.
+    /// Wait (up to 5 s) until every requested listing, and the folder sizes that follow it,
+    /// has arrived and been applied.
     pub fn settle(&mut self) {
         self.flush();
         let t = Instant::now();
-        while self.local_inflight + self.remote_inflight > 0 && t.elapsed() < Duration::from_secs(5) {
+        let busy = |a: &Self| {
+            a.local_inflight + a.remote_inflight > 0 || !a.local_loader.is_idle() || !a.remote_loader.is_idle()
+        };
+        while busy(self) && t.elapsed() < Duration::from_secs(5) {
             self.pump();
             self.flush();
             std::thread::sleep(Duration::from_millis(2));
@@ -816,7 +897,11 @@ impl App {
     /// This window is the installed copy: clear old downloads and look for updates.
     pub fn start_update_checks(&self, ctx: &egui::Context) {
         if let Some(root) = crate::update::staging_root() {
-            crate::update::clean_staging(&root, None);
+            crate::update::Staging::clean_abandoned(&root);
+        }
+        // 0.3.0 downloaded into `update\<version>` and never removed it.
+        if let Some(legacy) = crate::update::legacy_download_root() {
+            crate::update::remove_legacy_downloads(&legacy);
         }
         self.updater.start_checks(ctx);
     }
@@ -836,20 +921,80 @@ impl App {
             None => {}
         }
         if self.updater.ready_to_restart(busy) {
-            let exe = crate::install::Layout::system().exe();
-            match std::process::Command::new(&exe).spawn() {
-                Ok(_) => {
+            match super::updater::schedule_restart() {
+                Ok(()) => {
                     self.updater.restarted();
                     self.allow_close = true;
                     ctx.send_viewport_cmd(ViewportCommand::Close);
                 }
                 Err(e) => {
-                    log::warn!("start {}: {e}", exe.display());
+                    log::warn!("schedule update restart: {e:#}");
                     let msg = self.updater.restart_failed(&e.to_string());
                     self.tell(msg);
                 }
             }
         }
+    }
+
+    /// True while a real (not previewed) transfer waits or runs.
+    pub(super) fn transfers_busy(&self) -> bool {
+        self.preview.is_none() && self.queue.busy()
+    }
+
+    /// The 전송 현황 record (pictures and tests feed it).
+    pub fn history_mut(&mut self) -> &mut History {
+        &mut self.history
+    }
+
+    /// Open or close the 전송 현황 window.
+    pub fn show_status(&mut self, open: bool) {
+        self.status_open = open;
+    }
+
+    /// Whether the 전송 현황 window is open.
+    pub fn status_shown(&self) -> bool {
+        self.status_open
+    }
+
+    /// Sample the live jobs (at most once a second) and draw the 전송 현황 window if it is open.
+    fn status(&mut self, ctx: &egui::Context, pal: &Palette) {
+        let now = Instant::now();
+        // The queue is read only when a sample is due, not every frame.
+        if self.history.due(now) {
+            let live = if self.preview.is_none() {
+                self.queue.sample_history(&mut self.history, now)
+            } else {
+                self.history.update(now, &[]);
+                Vec::new()
+            };
+            self.status_rows = status_window::rows(&live, &self.history);
+        }
+        if !self.status_rows.is_empty() || self.queue.has_final_counters() {
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
+        if !self.status_open {
+            return;
+        }
+        let cpu = self.cpu.sample(now);
+        let rows = &self.status_rows;
+        let mut builder = egui::ViewportBuilder::default()
+            .with_title(status_window::TITLE)
+            .with_inner_size(status_window::SIZE)
+            .with_min_inner_size([520.0, 320.0]);
+        static ICON: std::sync::OnceLock<Option<Arc<egui::IconData>>> = std::sync::OnceLock::new();
+        if let Some(icon) = ICON.get_or_init(|| super::window_icon().ok().map(Arc::new)) {
+            builder = builder.with_icon(icon.clone());
+        }
+        let hist = &self.history;
+        let close = ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("status"), builder, |ui, _class| {
+            egui::CentralPanel::no_frame().show(ui, |ui| status_window::show(ui, pal, hist, rows, cpu));
+            ui.ctx().input(|i| i.viewport().close_requested())
+        });
+        if close {
+            self.status_open = false;
+        }
+        // The CPU reading and the chart move once a second while the window is open.
+        ctx.request_repaint_after(Duration::from_secs(1));
     }
 
     /// Show the same-name dialog for `ask`.
@@ -872,9 +1017,9 @@ impl App {
 
     fn top_bar(&mut self, ui: &mut Ui, pal: &Palette) {
         let frame = egui::Frame::new().fill(pal.surface).inner_margin(Margin::symmetric(14, 8));
-        let (settings_open, view) = (self.settings_open, self.view);
+        let (settings_open, view, status_open) = (self.settings_open, self.view, self.status_open);
         let update = self.updater.button(self.preview.is_none() && self.queue.busy());
-        let (_, (gear, new_view, update_clicked)) = egui::Panel::top("top-bar")
+        let (_, (gear, chart, new_view, update_clicked)) = egui::Panel::top("top-bar")
             .frame(frame)
             .show(ui, |ui| {
                 egui::Sides::new().height(32.0).show(
@@ -890,16 +1035,23 @@ impl App {
                             .selected(settings_open)
                             .min_size(vec2(34.0, 30.0));
                         let gear = ui.add(gear).on_hover_text("설정").clicked();
+                        let chart = egui::Button::new(RichText::new(icon::CHART_LINE).size(17.0))
+                            .selected(status_open)
+                            .min_size(vec2(34.0, 30.0));
+                        let chart = ui.add(chart).on_hover_text("전송 현황 창을 엽니다").clicked();
                         ui.add_space(8.0);
                         let new_view = view_switch(ui, pal, view);
                         let update_clicked = update.is_some_and(|b| update_button(ui, pal, b));
-                        (gear, new_view, update_clicked)
+                        (gear, chart, new_view, update_clicked)
                     },
                 )
             })
             .inner;
         if gear {
             self.toggle_settings();
+        }
+        if chart {
+            self.status_open = !self.status_open;
         }
         if let Some(v) = new_view {
             self.view = v;
@@ -1220,6 +1372,7 @@ impl eframe::App for App {
         self.pump();
         // Settings first: an applied key or port takes effect before the peer is (re)opened.
         self.poll_settings();
+        self.poll_measure();
         self.poll_updater(&ctx);
         self.sync_peer();
         self.handle_close(&ctx);
@@ -1238,6 +1391,7 @@ impl eframe::App for App {
         });
         self.os_drops(&ctx, &pal);
         self.dialogs(&ctx, &pal);
+        self.status(&ctx, &pal);
         self.flush();
         if self.preview.is_none() && self.queue.busy() {
             ctx.request_repaint_after(Duration::from_millis(250));
@@ -1261,6 +1415,7 @@ impl eframe::App for App {
 
     fn on_exit(&mut self) {
         self.updater.cancel();
+        self.measurer.abort();
         if !self.queue.shutdown(Duration::from_secs(5)) {
             log::warn!("some transfers were still stopping when the window closed");
         }
@@ -1321,6 +1476,117 @@ pub fn plan_jobs(dir: Direction, items: &[NodePath], dest: &str, peer: &Peer) ->
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    use crate::gui::source::{Dir, DirSize, Entry, Listed, SizeEvent, SizeFeed};
+    use crate::gui::tree::{Load, Shown};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Every folder holds `A/`, `B/` and a file; their sizes grow forever. Counts the listings
+    /// of each path and the walks that were stopped.
+    #[derive(Default)]
+    struct Walking {
+        lists: Mutex<HashMap<String, usize>>,
+        stopped: Arc<AtomicUsize>,
+    }
+    impl Walking {
+        fn lists(&self, path: &str) -> usize {
+            self.lists.lock().unwrap().get(path).copied().unwrap_or(0)
+        }
+    }
+    struct Forever(Arc<AtomicUsize>, u64);
+    impl SizeFeed for Forever {
+        fn next(&mut self) -> SizeEvent {
+            std::thread::sleep(Duration::from_millis(20));
+            self.1 += 1;
+            SizeEvent::Size("A".into(), DirSize { bytes: self.1, files: 1, done: false, partial: false })
+        }
+    }
+    impl Drop for Forever {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    impl Source for Walking {
+        fn list(&self, _path: &str) -> anyhow::Result<Dir> {
+            let e = |name: &str, is_dir| Entry { name: name.into(), is_dir, size: 5, mtime_ns: 0 };
+            Ok(Dir { entries: vec![e("A", true), e("B", true), e("f", false)], total: 3 })
+        }
+        fn label(&self) -> String {
+            "walking".into()
+        }
+        fn list_sized(&self, path: &str) -> anyhow::Result<Listed> {
+            *self.lists.lock().unwrap().entry(path.to_string()).or_default() += 1;
+            Ok(Listed { dir: self.list(path)?, sizes: Some(Box::new(Forever(self.stopped.clone(), 0))) })
+        }
+    }
+
+    fn walking_app(ctx: &egui::Context, local: Arc<Walking>, share: Arc<Walking>) -> App {
+        let root = RootSpec { label: "X".into(), path: "X".into(), icon: NodeIcon::Drive, style: PathStyle::Windows };
+        let parts = Parts {
+            cfg: Config::default(),
+            config_path: PathBuf::from("tailpipe.toml"),
+            local,
+            roots: vec![root],
+            remote: Arc::new(move |_: &Peer, _: &Config| share.clone() as Arc<dyn Source>),
+            fetch_devices: false,
+            mode: Mode::Portable,
+            service: || SvcState::Missing,
+        };
+        App::with_parts(ctx, parts)
+    }
+
+    /// Poll `app` (as frames do) until `done`, for up to 5 s.
+    fn poll_until(app: &mut App, mut done: impl FnMut(&mut App) -> bool) -> bool {
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs(5) {
+            app.poll();
+            if done(app) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        false
+    }
+
+    #[test]
+    fn connecting_walks_the_share_once_for_every_view() {
+        let ctx = egui::Context::default();
+        let share = Arc::new(Walking::default());
+        let mut app = walking_app(&ctx, Arc::default(), share.clone());
+        app.select_device("100.64.0.9");
+        let listed = poll_until(&mut app, |a| {
+            let r = a.remote.as_ref().unwrap();
+            let loaded = |t: &TreeModel| t.node(t.roots()[0]).load == Load::Loaded;
+            loaded(&r.tree) && loaded(&r.folders) && r.table.load == Load::Loaded
+        });
+        assert!(listed, "the tree, the folder pane and the table all have the share");
+        assert_eq!(share.lists(""), 1, "one listing and one walk of the share");
+        let r = app.remote.as_ref().unwrap();
+        let a = r.tree.find("A").unwrap();
+        assert!(matches!(r.tree.shown_size(a), Some(Shown::Dir(_)) | Some(Shown::Pending)));
+    }
+
+    #[test]
+    fn collapsing_a_folder_stops_its_walk_and_opening_it_walks_again() {
+        let ctx = egui::Context::default();
+        let local = Arc::new(Walking::default());
+        let mut app = walking_app(&ctx, local.clone(), Arc::default());
+        app.open_local_nowait("X");
+        let a_sized = |app: &mut App| {
+            let t = app.local_tree();
+            t.find(r"X\A").is_some_and(|a| matches!(t.shown_size(a), Some(Shown::Dir(_))))
+        };
+        assert!(poll_until(&mut app, a_sized), "X's folders are walked");
+        app.open_local_nowait(r"X\A");
+        assert!(poll_until(&mut app, |a| a.local_tree().find(r"X\A\A").is_some()), "X\\A is listed");
+        let root = app.local_tree().roots()[0];
+        assert_eq!(app.local_tree().toggle(root), None);
+        assert!(poll_until(&mut app, |_| local.stopped.load(Ordering::SeqCst) == 2), "both walks stop");
+        app.open_local_nowait("X");
+        assert!(poll_until(&mut app, |_| local.lists(r"X\A") == 2), "the open folder below is walked again");
+        assert_eq!(local.lists("X"), 2);
+    }
 
     fn np(path: &str, is_dir: bool) -> NodePath {
         NodePath { path: path.into(), name: path.rsplit(['\\', '/']).next().unwrap_or("").into(), is_dir }

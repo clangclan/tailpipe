@@ -36,6 +36,11 @@ pub struct ServerConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct TransferConfig {
+    /// Choose the session parameters from the measurement of the peer (`crate::tune`);
+    /// `false` = use the values below as they are (0.3.0 behaviour).
+    pub auto: bool,
+    /// Automatic mode: most memory one transfer's slab pool may use, MiB.
+    pub memory_budget_mib: u32,
     pub slab_size_mib: u32,
     pub data_streams: u8,
     pub socket_buf_mib: u32,
@@ -49,12 +54,20 @@ pub struct TransferConfig {
     /// Extra mtime tolerance when deciding whether an existing file is up to date.
     pub mtime_tolerance_ms: u64,
 
+    /// Automatic mode: the exact socket buffer size in bytes chosen by `tune::apply`
+    /// (`socket_buf_mib` holds it rounded up). Not part of the config file.
+    #[serde(skip)]
+    pub socket_buf_bytes: Option<usize>,
+
     /// Test hook: drop data stream 0 once after this many blocks were written to it.
     #[serde(skip)]
     pub debug_drop_stream_after: Option<u64>,
     /// Test hook: the sender aborts the session after this many blocks were acknowledged.
     #[serde(skip)]
     pub debug_abort_after_acks: Option<u64>,
+    /// Test hook: the sender's stall timeout in milliseconds instead of 60 s.
+    #[serde(skip)]
+    pub debug_stall_timeout_ms: Option<u64>,
     /// Test hook: give block zero a bad checksum for this many writes.
     #[cfg(test)]
     #[serde(skip)]
@@ -77,6 +90,10 @@ pub struct DevConfig {
     /// Test hook: maximum entries in one folder listing (default [`crate::server::LIST_LIMIT`]).
     #[serde(skip)]
     pub list_limit: Option<usize>,
+    /// Test hook: walk listed folders for their sizes in the smallest slices (a few dozen
+    /// entries), pausing this long after each unfinished one, so a walk has progress steps.
+    #[serde(skip)]
+    pub dir_size_slow_ms: Option<u64>,
 }
 
 impl Default for Config {
@@ -108,6 +125,8 @@ impl Default for ServerConfig {
 impl Default for TransferConfig {
     fn default() -> Self {
         TransferConfig {
+            auto: true,
+            memory_budget_mib: 256,
             slab_size_mib: 4,
             data_streams: 4,
             socket_buf_mib: 8,
@@ -119,8 +138,10 @@ impl Default for TransferConfig {
             max_pool_slabs_rx: 96,
             heartbeat_timeout_s: 10,
             mtime_tolerance_ms: 0,
+            socket_buf_bytes: None,
             debug_drop_stream_after: None,
             debug_abort_after_acks: None,
+            debug_stall_timeout_ms: None,
             #[cfg(test)]
             bad_checksum_writes: 0,
         }
@@ -129,6 +150,7 @@ impl Default for TransferConfig {
 
 impl TransferConfig {
     pub fn validate(&self) -> Result<()> {
+        ensure!((64..=4096).contains(&self.memory_budget_mib), "transfer.memory_budget_mib must be 64..=4096");
         ensure!((1..=16).contains(&self.slab_size_mib), "transfer.slab_size_mib must be 1..=16");
         ensure!((1..=8).contains(&self.data_streams), "transfer.data_streams must be 1..=8");
         ensure!((1..=64).contains(&self.socket_buf_mib), "transfer.socket_buf_mib must be 1..=64");
@@ -136,16 +158,18 @@ impl TransferConfig {
         ensure!((1..=32).contains(&self.zstd_workers), "transfer.zstd_workers must be 1..=32");
         ensure!((1..=32).contains(&self.disk_workers), "transfer.disk_workers must be 1..=32");
         ensure!((1..=8).contains(&self.reader_threads), "transfer.reader_threads must be 1..=8");
-        ensure!(self.max_pool_slabs_tx >= 8, "transfer.max_pool_slabs_tx must be >= 8");
-        ensure!(self.max_pool_slabs_rx >= 8, "transfer.max_pool_slabs_rx must be >= 8");
+        ensure!(self.max_pool_slabs_tx >= MIN_POOL_SLABS, "transfer.max_pool_slabs_tx must be >= {MIN_POOL_SLABS}");
+        ensure!(self.max_pool_slabs_rx >= MIN_POOL_SLABS, "transfer.max_pool_slabs_rx must be >= {MIN_POOL_SLABS}");
         ensure!(self.heartbeat_timeout_s >= 3, "transfer.heartbeat_timeout_s must be >= 3");
         Ok(())
     }
 
     pub fn socket_buf(&self) -> usize {
-        self.socket_buf_mib as usize * 1024 * 1024
+        self.socket_buf_bytes.unwrap_or(self.socket_buf_mib as usize * 1024 * 1024)
     }
 }
+
+pub(crate) const MIN_POOL_SLABS: usize = 8;
 
 impl Config {
     pub fn psk_bytes(&self) -> Result<Vec<u8>> {
@@ -228,12 +252,21 @@ fn save_atomic(
 
 struct TempConfig(PathBuf);
 
+const TEMP_CONFIG_PREFIX: &str = ".tailpipe-config-";
+
+#[cfg(windows)]
+pub(crate) fn is_temp_config_name(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .and_then(|s| s.strip_prefix(TEMP_CONFIG_PREFIX)?.strip_suffix(".tmp"))
+        .is_some_and(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+}
+
 impl TempConfig {
     fn create(dir: &Path, open: impl Fn(&Path) -> std::io::Result<std::fs::File>) -> Result<(Self, std::fs::File)> {
         // A private name for each writer also leaves any legacy `tailpipe.toml.new` entry alone.
         for _ in 0..16 {
             let id = hex::encode(crate::auth::random_bytes::<16>());
-            let path = dir.join(format!(".tailpipe-config-{id}.tmp"));
+            let path = dir.join(format!("{TEMP_CONFIG_PREFIX}{id}.tmp"));
             match open(&path) {
                 Ok(file) => return Ok((Self(path), file)),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -377,6 +410,10 @@ max_sessions = 2
 max_zstd_level = 9
 
 [transfer]
+# Pick block size, streams, buffers and zstd level from the last measurement of the peer
+# (`tailpipe-cli bench <HOST>` or the settings window). false = use the values below.
+auto = true
+memory_budget_mib = 256  # automatic mode: largest slab pool of one transfer
 slab_size_mib = 4        # solid-block size; consider 8 on fast links with spare RAM
 data_streams = 4         # parallel TCP streams; raise to 6-8 when RTT > 50 ms
 socket_buf_mib = 8       # SO_SNDBUF / SO_RCVBUF

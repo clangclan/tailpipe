@@ -21,8 +21,11 @@ pub const CKPT_INTERVAL: u64 = 64 << 20;
 pub struct Params {
     pub slab: usize,
     pub streams: u8,
-    /// Level used when this side is the sender.
+    /// Level used when this side is the sender (the starting level when adaptive).
     pub zstd_level: i32,
+    /// Adaptive zstd (design auto-tune §5) when this side is the sender: the highest level
+    /// the controller may move to. `None` = the level stays fixed.
+    pub adaptive_zstd: Option<u8>,
     pub t: TransferConfig,
     pub ui: Ui,
     /// Label for telemetry and log lines.

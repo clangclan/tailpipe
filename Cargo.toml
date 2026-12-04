@@ -1,6 +1,6 @@
 [package]
 name = "tailpipe"
-version = "0.3.0"
+version = "0.4.1"
 edition = "2024"
 description = "Tailpipe: bidirectional bulk file transfer over a Tailscale tailnet (TSFT protocol)"
 license = "AGPL-3.0-only"
@@ -57,6 +57,8 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Registry",
     "Win32_System_Com",
     "Win32_System_Console",
+    "Win32_Networking_WinSock",
+    "Win32_NetworkManagement_IpHelper",
 ] }
 mslnk = "0.1"
 winreg = "0.56"

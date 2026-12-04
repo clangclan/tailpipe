@@ -30,6 +30,34 @@ pub fn size(b: u64) -> String {
     }
 }
 
+/// `1,234,567` (thousands separated by commas).
+pub fn count(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// A folder's size: `3.1 MB`, also while the walk goes on (a spinner is drawn beside a growing
+/// total), and `≥ 3.1 MB` for a finished lower bound (some folders could not be read).
+pub fn dir_size(s: &crate::dirsize::DirSize) -> String {
+    if s.done && s.partial { format!("≥ {}", size(s.bytes)) } else { size(s.bytes) }
+}
+
+/// What not counting every folder means, for the hover text.
+pub const PARTIAL_NOTE: &str = "읽을 수 없는 폴더가 있어 일부만 셌습니다";
+
+/// The hover text of a folder size: the file count, and the note when it is a lower bound.
+pub fn dir_size_tip(s: &crate::dirsize::DirSize) -> String {
+    let files = format!("파일 {}개", count(s.files));
+    if s.partial { format!("{files}\n{PARTIAL_NOTE}") } else { files }
+}
+
 /// `910 MB/s`
 pub fn speed(bytes_per_s: f64) -> String {
     let b = bytes_per_s.max(0.0);
@@ -80,6 +108,14 @@ pub fn eta(d: Duration) -> String {
 pub fn error(e: &anyhow::Error) -> String {
     use crate::proto::status;
     use std::io::ErrorKind;
+    if let Some(b) = e.chain().find_map(|c| c.downcast_ref::<crate::bench::BenchError>()) {
+        use crate::bench::BenchError;
+        return match b {
+            BenchError::Busy => "상대가 다른 전송 중이라 측정할 수 없습니다".into(),
+            BenchError::Denied(m) => format!("상대 PC가 측정을 거부했습니다: {m}"),
+            BenchError::Unsupported(_) => "상대 Tailpipe가 측정을 지원하지 않습니다(0.4.1 이상 필요)".into(),
+        };
+    }
     if let Some(r) = e.downcast_ref::<crate::client::Refused>() {
         return match r.status {
             status::AUTH_FAILED => "연결 키가 다릅니다. 설정에서 같은 키를 넣으세요.".into(),
@@ -140,6 +176,31 @@ mod tests {
     }
 
     #[test]
+    fn counts_and_folder_sizes() {
+        use crate::dirsize::DirSize;
+        assert_eq!(count(0), "0");
+        assert_eq!(count(999), "999");
+        assert_eq!(count(1_000), "1,000");
+        assert_eq!(count(1_234_567), "1,234,567");
+        assert_eq!(dir_size(&DirSize { bytes: 12_698, files: 3, done: true, partial: false }), "12.4 KB");
+        // A growing total is the number alone (the spinner beside it says it grows), never the
+        // "…" of a cut-off name; a lower bound says so.
+        assert_eq!(dir_size(&DirSize { bytes: 12_698, files: 3, done: false, partial: false }), "12.4 KB");
+        assert_eq!(dir_size(&DirSize { bytes: 12_698, files: 3, done: true, partial: true }), "≥ 12.4 KB");
+        assert!(!dir_size(&DirSize { bytes: 1 << 30, files: 3, done: false, partial: true }).contains('…'));
+    }
+
+    #[test]
+    fn folder_size_tips_count_files_and_say_when_partial() {
+        use crate::dirsize::DirSize;
+        assert_eq!(dir_size_tip(&DirSize { bytes: 1, files: 1_234, done: true, partial: false }), "파일 1,234개");
+        assert_eq!(
+            dir_size_tip(&DirSize { bytes: 1, files: 7, done: true, partial: true }),
+            "파일 7개\n읽을 수 없는 폴더가 있어 일부만 셌습니다"
+        );
+    }
+
+    #[test]
     fn new_session_errors_read_in_korean() {
         let e = anyhow::Error::new(crate::client::ServerUnverified { host: "nas".into() });
         assert!(error(&e).starts_with("상대 PC의 연결 키가"), "{}", error(&e));
@@ -147,6 +208,17 @@ mod tests {
         assert!(error(&e).contains("종료되어"), "{}", error(&e));
         let e = crate::session::peer_failed("disk full");
         assert_eq!(error(&e), "상대 PC에서 오류가 나서 전송이 중단되었습니다 (disk full).");
+    }
+
+    #[test]
+    fn measurement_errors_read_in_korean() {
+        use crate::bench::BenchError;
+        let busy = anyhow::Error::new(BenchError::Busy).context("bench upload 1 stream(s)");
+        assert_eq!(error(&busy), "상대가 다른 전송 중이라 측정할 수 없습니다");
+        let denied = anyhow::Error::new(BenchError::Denied("nothing is shared".into()));
+        assert_eq!(error(&denied), "상대 PC가 측정을 거부했습니다: nothing is shared");
+        let old = anyhow::Error::new(BenchError::Unsupported("unknown operation 4".into())).context("bench");
+        assert_eq!(error(&old), "상대 Tailpipe가 측정을 지원하지 않습니다(0.4.1 이상 필요)");
     }
 
     #[test]

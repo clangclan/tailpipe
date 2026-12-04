@@ -8,7 +8,7 @@ use egui_phosphor::regular as icon;
 
 use super::fmt;
 use super::paint;
-use super::queue::{Direction, JobState, JobView};
+use super::queue::{Direction, JobSpec, JobState, JobView};
 use super::theme::Palette;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,19 +26,23 @@ const MAX_FAILURES: usize = 50;
 
 /// What moves and where to, e.g. `보고서.pdf` and `HOME-NAS /backup/2026`.
 pub fn describe(j: &JobView) -> (String, String) {
-    match j.spec.dir {
+    describe_spec(&j.spec)
+}
+
+/// [`describe`] for a job's spec.
+pub fn describe_spec(spec: &JobSpec) -> (String, String) {
+    match spec.dir {
         Direction::Push => {
-            let what = j
-                .spec
+            let what = spec
                 .local
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| j.spec.local.display().to_string());
-            (what, format!("{} /{}", j.spec.host_label, j.spec.remote))
+                .unwrap_or_else(|| spec.local.display().to_string());
+            (what, format!("{} /{}", spec.host_label, spec.remote))
         }
         Direction::Pull => {
-            let what = j.spec.remote.rsplit('/').next().unwrap_or(&j.spec.remote).to_string();
-            (what, j.spec.local.display().to_string())
+            let what = spec.remote.rsplit('/').next().unwrap_or(&spec.remote).to_string();
+            (what, spec.local.display().to_string())
         }
     }
 }

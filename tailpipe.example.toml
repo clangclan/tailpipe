@@ -15,6 +15,10 @@ max_sessions = 2
 max_zstd_level = 9
 
 [transfer]
+# Pick block size, streams, buffers and zstd level from the last measurement of the peer
+# (`tailpipe-cli bench <HOST>` or the settings window). false = use the values below.
+auto = true
+memory_budget_mib = 256  # automatic mode: largest slab pool of one transfer
 slab_size_mib = 4        # solid-block size; consider 8 on fast links with spare RAM
 data_streams = 4         # parallel TCP streams; raise to 6-8 when RTT > 50 ms
 socket_buf_mib = 8       # SO_SNDBUF / SO_RCVBUF

@@ -2,7 +2,7 @@
 //! folder's items as a sortable table on the right.
 
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use eframe::egui::{self, Align, Align2, Color32, FontId, Layout, Rect, RichText, Sense, Ui, UiBuilder, pos2, vec2};
 use egui_phosphor::regular as icon;
@@ -10,9 +10,9 @@ use egui_phosphor::regular as icon;
 use super::app::App;
 use super::devices_panel::{Choice, DeviceList, DeviceView};
 use super::side_by_side::no_peer;
-use super::source::{Dir, Entry};
+use super::source::{Dir, DirSize, Entry};
 use super::theme::{Palette, ROW_H};
-use super::tree::{self, Load, Mods, NodePath, PathStyle, join};
+use super::tree::{self, Load, Mods, NodePath, PathStyle, Shown, join};
 use super::{fmt, paint};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,6 +34,12 @@ pub struct FileTable {
     pub ascending: bool,
     selected: HashSet<String>,
     anchor: Option<usize>,
+    /// The sizes of the listed folders, by name, as far as they are known.
+    sizes: HashMap<String, DirSize>,
+    /// Folder sizes are still coming.
+    sizes_coming: bool,
+    /// Sorted by size and a folder's size became final (or went) since the last sort.
+    needs_sort: bool,
 }
 
 impl Default for FileTable {
@@ -54,6 +60,9 @@ impl FileTable {
             ascending: true,
             selected: HashSet::new(),
             anchor: None,
+            sizes: HashMap::new(),
+            sizes_coming: false,
+            needs_sort: false,
         }
     }
 
@@ -66,14 +75,76 @@ impl FileTable {
         self.total = 0;
         self.selected.clear();
         self.anchor = None;
+        self.sizes.clear();
+        self.sizes_coming = false;
+        self.needs_sort = false;
     }
 
+    /// The listing arrived, without folder sizes.
     pub fn apply(&mut self, generation: u64, res: Result<Dir, String>) {
+        self.apply_listing(generation, res, false);
+    }
+
+    /// A folder size of listing `generation` arrived (ignored for another listing or a file).
+    pub fn apply_size(&mut self, generation: u64, name: &str, size: DirSize) {
+        if generation != self.generation || self.load != Load::Loaded {
+            return;
+        }
+        // Kept by name; only folders read it (a file cannot share a folder's name).
+        let slot = self.sizes.entry(name.to_string()).or_insert(size);
+        // A finished size stays until the new walk has finished too.
+        if size.done || !slot.done {
+            *slot = size;
+        }
+        // Growing sizes move no rows; only a final one does (a few times per folder, not 4×/s).
+        self.needs_sort |= self.sort == SortKey::Size && size.done;
+    }
+
+    /// No more sizes will come for listing `generation`.
+    pub fn sizes_end(&mut self, generation: u64) {
+        if generation != self.generation {
+            return;
+        }
+        self.sizes_coming = false;
+        // A walk that broke off: what it had counted is not the folder's size.
+        let before = self.sizes.len();
+        self.sizes.retain(|_, s| s.done);
+        self.needs_sort |= self.sort == SortKey::Size && self.sizes.len() != before;
+    }
+
+    /// What the size column shows for `row`.
+    pub fn shown_size(&self, row: usize) -> Option<Shown> {
+        let e = self.entries.get(row)?;
+        if !e.is_dir {
+            return Some(Shown::File(e.size));
+        }
+        match self.sizes.get(&e.name) {
+            Some(s) => Some(Shown::Dir(*s)),
+            None => self.sizes_coming.then_some(Shown::Pending),
+        }
+    }
+
+    /// Sort again if sizes became final while sorted by size (once per frame, not per size),
+    /// unless `held`: the pointer is over the table or a button is down, where a row moving
+    /// under it would take the click. The selection and the shift-click anchor stay on their items.
+    pub fn sort_if_needed(&mut self, held: bool) {
+        if held || !std::mem::take(&mut self.needs_sort) {
+            return;
+        }
+        let anchor = self.anchor.and_then(|a| self.entries.get(a)).map(|e| (e.name.clone(), e.is_dir));
+        self.resort();
+        self.anchor =
+            anchor.and_then(|(name, is_dir)| self.entries.iter().position(|e| e.name == name && e.is_dir == is_dir));
+    }
+
+    /// The listing arrived; `sized` when the sizes of its folders follow.
+    pub fn apply_listing(&mut self, generation: u64, res: Result<Dir, String>, sized: bool) {
         if generation != self.generation || self.load != Load::Loading {
             return;
         }
         match res {
             Ok(dir) => {
+                self.sizes_coming = sized;
                 self.entries = dir.entries;
                 self.total = dir.total;
                 self.load = Load::Loaded;
@@ -85,11 +156,14 @@ impl FileTable {
 
     fn resort(&mut self) {
         let (key, asc) = (self.sort, self.ascending);
+        let sizes = &self.sizes;
+        // A folder's size is everything below it; one not known yet counts as 0.
+        let size = |e: &Entry| if e.is_dir { sizes.get(&e.name).map_or(0, |s| s.bytes) } else { e.size };
         self.entries.sort_by(|a, b| {
             b.is_dir.cmp(&a.is_dir).then_with(|| {
                 let o = match key {
                     SortKey::Name => Ordering::Equal,
-                    SortKey::Size => a.size.cmp(&b.size),
+                    SortKey::Size => size(a).cmp(&size(b)),
                     SortKey::Modified => a.mtime_ns.cmp(&b.mtime_ns),
                 }
                 .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
@@ -333,7 +407,7 @@ impl App {
                 for q in r.folders.refresh(&path) {
                     self.pending.push((r.folders_key, q));
                 }
-                self.browse(&path);
+                self.open_table(&path, true);
             }
         }
     }
@@ -460,6 +534,7 @@ fn table_cols(r: Rect) -> (Rect, Rect, Rect, Rect) {
 /// retries come back as a [`Tool`].
 fn table_body(ui: &mut Ui, pal: &Palette, t: &mut FileTable, mods: Mods) -> Option<Tool> {
     let mut out = None;
+    t.sort_if_needed(ui.rect_contains_pointer(ui.max_rect()) || ui.input(|i| i.pointer.any_down()));
     let small = FontId::proportional(12.5);
     let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
     let (_, c_name, c_size, c_time) = table_cols(head);
@@ -547,11 +622,18 @@ fn table_body(ui: &mut Ui, pal: &Palette, t: &mut FileTable, mods: Mods) -> Opti
                         let p = ui.painter();
                         p.text(c_glyph.center(), Align2::CENTER_CENTER, glyph, FontId::proportional(16.0), color);
                         let cut = paint::text(ui, c_name, &e.name, body.clone(), pal.text, Align2::LEFT_CENTER);
-                        if !e.is_dir {
-                            paint::text(ui, c_size, &fmt::size(e.size), small.clone(), pal.muted, Align2::RIGHT_CENTER);
+                        let shown = t.shown_size(i);
+                        if let Some(s) = shown {
+                            let painter = ui.painter_at(c_size.expand(1.0));
+                            tree::paint_size(ui, &painter, c_size.right(), c_size.center().y, s, pal);
                         }
                         paint::text(ui, c_time, &fmt::time(e.mtime_ns), small.clone(), pal.muted, Align2::RIGHT_CENTER);
-                        let resp = if cut { resp.on_hover_text(&e.name) } else { resp };
+                        let over_size = resp.hover_pos().is_some_and(|p| c_size.contains(p));
+                        let resp = match shown {
+                            Some(Shown::Dir(s)) if over_size => resp.on_hover_text(fmt::dir_size_tip(&s)),
+                            _ if cut => resp.on_hover_text(&e.name),
+                            _ => resp,
+                        };
                         if resp.double_clicked() && e.is_dir {
                             open = Some(t.entry_path(i));
                         } else if resp.clicked() {
@@ -639,6 +721,82 @@ mod tests {
         assert_eq!(t.selected().len(), 2);
         t.open("z", 3);
         assert!(t.selected().is_empty());
+    }
+
+    fn sz(bytes: u64, done: bool) -> DirSize {
+        DirSize { bytes, files: bytes / 10, done, partial: false }
+    }
+
+    fn row(t: &FileTable, name: &str) -> usize {
+        t.entries.iter().position(|e| e.name == name).unwrap()
+    }
+
+    #[test]
+    fn table_takes_folder_sizes_by_name() {
+        let mut t = FileTable::new();
+        t.open("x", 1);
+        t.apply_listing(1, listing(), true);
+        assert_eq!(t.shown_size(row(&t, "A")), Some(Shown::Pending));
+        assert_eq!(t.shown_size(row(&t, "b.txt")), Some(Shown::File(5)));
+        t.apply_size(1, "A", sz(40, false));
+        assert_eq!(t.shown_size(row(&t, "A")), Some(Shown::Dir(sz(40, false))));
+        t.apply_size(1, "A", sz(50, true));
+        t.apply_size(0, "Z", sz(70, true));
+        t.apply_size(1, "b.txt", sz(70, true));
+        assert_eq!(t.shown_size(row(&t, "A")), Some(Shown::Dir(sz(50, true))));
+        assert_eq!(t.shown_size(row(&t, "Z")), Some(Shown::Pending), "another listing's size is ignored");
+        assert_eq!(t.shown_size(row(&t, "b.txt")), Some(Shown::File(5)), "files keep their own size");
+        t.apply_size(1, "Z", sz(3, false));
+        t.sizes_end(1);
+        assert_eq!(t.shown_size(row(&t, "Z")), None, "a walk that broke off shows nothing");
+        assert_eq!(t.shown_size(row(&t, "A")), Some(Shown::Dir(sz(50, true))));
+        t.open("y", 2);
+        t.apply(2, listing());
+        assert_eq!(t.shown_size(row(&t, "A")), None, "a new folder starts without sizes");
+    }
+
+    #[test]
+    fn table_sorts_folders_by_their_size() {
+        let mut t = FileTable::new();
+        t.open("x", 1);
+        t.apply_listing(1, listing(), true);
+        t.apply_size(1, "A", sz(50, true));
+        t.set_sort(SortKey::Size);
+        assert_eq!(names(&t), ["Z", "A", "b.txt", "a.txt"], "an unknown size counts as 0");
+        t.click(row(&t, "A"), Mods::default());
+        t.apply_size(1, "Z", sz(100, true));
+        t.sort_if_needed(false);
+        assert_eq!(names(&t), ["A", "Z", "b.txt", "a.txt"]);
+        assert!(t.is_selected(0), "the selection follows the folder");
+        t.click(2, Mods { shift: true, ..Mods::default() });
+        let sel: Vec<String> = t.selected().into_iter().map(|p| p.name).collect();
+        assert_eq!(sel, ["A", "Z", "b.txt"], "the anchor followed it too");
+        t.set_sort(SortKey::Size);
+        assert_eq!(names(&t), ["Z", "A", "a.txt", "b.txt"]);
+    }
+
+    #[test]
+    fn sizes_reorder_the_table_only_when_final_and_never_under_the_pointer() {
+        let mut t = FileTable::new();
+        t.open("x", 1);
+        t.apply_listing(1, listing(), true);
+        t.set_sort(SortKey::Size);
+        t.set_sort(SortKey::Size);
+        assert_eq!(names(&t), ["Z", "A", "a.txt", "b.txt"], "largest first; no sizes yet");
+        t.click(row(&t, "Z"), Mods::default());
+        t.apply_size(1, "A", sz(500, false));
+        t.sort_if_needed(false);
+        assert_eq!(names(&t), ["Z", "A", "a.txt", "b.txt"], "a growing size moves no row");
+        t.apply_size(1, "A", sz(900, true));
+        t.sort_if_needed(true);
+        assert_eq!(names(&t), ["Z", "A", "a.txt", "b.txt"], "not while the pointer is over the table");
+        t.sort_if_needed(true);
+        assert_eq!(names(&t)[0], "Z");
+        t.sort_if_needed(false);
+        assert_eq!(names(&t), ["A", "Z", "a.txt", "b.txt"], "once the pointer has left");
+        assert!(t.is_selected(row(&t, "Z")) && !t.is_selected(row(&t, "A")), "the selection stays on its item");
+        t.sort_if_needed(false);
+        assert_eq!(names(&t)[0], "A");
     }
 
     #[test]

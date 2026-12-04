@@ -7,11 +7,11 @@ use anyhow::{Context, Result, bail};
 use crossbeam_channel::{Receiver, Sender, select};
 use polling::{Event, Events, Poller};
 use std::collections::HashMap;
-use std::io::{ErrorKind, Read};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::abort::{Abort, Slot};
@@ -24,7 +24,7 @@ use crate::manifest;
 use crate::net;
 use crate::pathutil::{self, join_rel, normalize_remote};
 use crate::proto::{
-    DATA_BIND_LEN, FileEntry, HelloAck, MANIFEST_BATCH_MAX, Msg, PROTO_VER, SESSION_FID, attr, client_flag,
+    DATA_BIND_LEN, FileEntry, Hello, HelloAck, MANIFEST_BATCH_MAX, Msg, PROTO_VER, SESSION_FID, attr, client_flag,
     decode_data_bind, file_status, msg, op, read_msg_pre_auth, status, write_msg,
 };
 use crate::receiver::{ReceiveDirectory, RecvConflicts};
@@ -50,6 +50,7 @@ struct Entry {
     target: PathBuf,
     push: bool,
     streams: u8,
+    bench: bool,
 }
 
 /// Two sessions collide when one writes into a tree the other uses. A PUSH target may not exist
@@ -68,11 +69,13 @@ struct Inner {
     ui: Ui,
     sessions: Mutex<HashMap<[u8; 16], Entry>>,
     /// Sessions past authentication (reserved slots).
-    active: AtomicUsize,
+    active: Arc<SessionGate>,
     /// Connections not authenticated yet (see [`MAX_PRE_AUTH`]).
     pre_auth: Arc<Mutex<PreAuthCount>>,
     stopping: AtomicBool,
     conflict_timeout: Duration,
+    /// Folder-size walks running for LIST connections (see [`MAX_SIZE_WALKS`]).
+    walks: WalkSlots,
 }
 
 /// Unauthenticated connections: in all and per source address.
@@ -146,6 +149,45 @@ pub struct Server {
     listeners: Vec<TcpListener>,
 }
 
+/// Admission and the updater's idle check share a lock. A closed gate never
+/// admits a new transfer between the idle check and the service stopping.
+#[derive(Default)]
+pub(crate) struct SessionGate(Mutex<Admission>);
+
+#[derive(Default)]
+struct Admission {
+    active: usize,
+    closed: bool,
+}
+
+impl SessionGate {
+    fn reserve(&self, limit: usize) -> std::result::Result<(), String> {
+        let mut state = self.0.lock().unwrap();
+        if state.closed {
+            return Err("the server is shutting down for an update".into());
+        }
+        if state.active >= limit {
+            return Err(format!("{limit} sessions already running"));
+        }
+        state.active += 1;
+        Ok(())
+    }
+
+    fn count(&self) -> usize {
+        self.0.lock().unwrap().active
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn close_if_idle(&self) -> bool {
+        let mut state = self.0.lock().unwrap();
+        if state.active != 0 {
+            return false;
+        }
+        state.closed = true;
+        true
+    }
+}
+
 /// Releases a session slot (and its registry entry) when the session ends.
 struct SlotGuard<'a> {
     inner: &'a Inner,
@@ -157,13 +199,17 @@ impl Drop for SlotGuard<'_> {
         if let Some(sid) = self.sid {
             self.inner.sessions.lock().unwrap().remove(&sid);
         }
-        self.inner.active.fetch_sub(1, Ordering::SeqCst);
+        self.inner.active.0.lock().unwrap().active -= 1;
     }
 }
 
 impl Server {
     /// Bind the listeners. Fails if no usable (Tailscale) address is available.
     pub fn bind(cfg: Config, ui: Ui) -> Result<Server> {
+        Self::bind_with_gate(cfg, ui, Arc::default())
+    }
+
+    fn bind_with_gate(cfg: Config, ui: Ui, gate: Arc<SessionGate>) -> Result<Server> {
         let psk = cfg.psk_bytes()?;
         if cfg.server.root.trim().is_empty() {
             bail!("server.root is not set in the config file");
@@ -210,10 +256,11 @@ impl Server {
             receive_root,
             ui,
             sessions: Mutex::new(HashMap::new()),
-            active: AtomicUsize::new(0),
+            active: gate,
             pre_auth: Arc::new(Mutex::new(PreAuthCount::default())),
             stopping: AtomicBool::new(false),
             conflict_timeout: CONFLICT_TIMEOUT,
+            walks: WalkSlots::default(),
         });
         Ok(Server { inner, listeners })
     }
@@ -246,7 +293,7 @@ impl Server {
             e.abort.trigger("server is shutting down");
         }
         let deadline = Instant::now() + Duration::from_secs(10);
-        while self.inner.active.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
+        while self.inner.active.count() > 0 && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(50));
         }
         accept_result??;
@@ -256,8 +303,12 @@ impl Server {
 
 /// Bind and serve; while no Tailscale address exists yet (e.g. at boot), retry every 10 s.
 pub fn serve(cfg: Config, ui: Ui, stop: Receiver<()>) -> Result<()> {
+    serve_with_gate(cfg, ui, stop, Arc::default())
+}
+
+pub(crate) fn serve_with_gate(cfg: Config, ui: Ui, stop: Receiver<()>, gate: Arc<SessionGate>) -> Result<()> {
     loop {
-        match Server::bind(cfg.clone(), ui) {
+        match Server::bind_with_gate(cfg.clone(), ui, gate.clone()) {
             Ok(s) => return s.run(stop),
             Err(e) if cfg.server.bind.is_empty() && net::tailscale_addrs().is_empty() => {
                 log::warn!("{e:#}; retrying in 10 s");
@@ -378,7 +429,9 @@ fn data_bind(inner: &Inner, mut s: TcpStream, ip: IpAddr, pre: &mut PreAuth) -> 
     net::tune_data(&s, inner.cfg.transfer.socket_buf())?;
     s.set_read_timeout(None)?;
     s.set_write_timeout(Some(DATA_WRITE_TIMEOUT))?;
-    e.abort.register(Slot::Data(idx), &s);
+    if !e.bench {
+        e.abort.register(Slot::Data(idx), &s);
+    }
     pre.release();
     let _ = e.inbox.send((idx, s));
     Ok(())
@@ -419,6 +472,10 @@ fn control_session(inner: &Inner, mut s: TcpStream, ip: IpAddr, pre: &mut PreAut
     let authed = Authed { psk: &inner.psk, server_nonce, client_nonce };
     if !hello.namespace.is_empty() {
         return reject(&mut s, status::BAD_PATH, format!("unknown namespace `{}`", hello.namespace));
+    }
+    if hello.op == op::BENCH {
+        // `path` names a direction, not a file: it never reaches the path checks below.
+        return bench_session(inner, s, ip, &hello, &authed);
     }
     let (rel, trailing) = match normalize_remote(&hello.path) {
         Ok(x) => x,
@@ -465,18 +522,18 @@ fn control_session(inner: &Inner, mut s: TcpStream, ip: IpAddr, pre: &mut PreAut
     }
     if hello.op == op::LIST {
         // A listing is a short request/response: no session slot, no data streams.
-        return send_listing(inner, s, &target, ip, &authed);
+        let sizes = hello.client_flags & client_flag::DIR_SIZES != 0;
+        return send_listing(inner, s, &target, ip, &authed, sizes);
     }
 
     // Reserve a session slot.
-    if inner.active.fetch_add(1, Ordering::SeqCst) >= inner.cfg.server.max_sessions {
-        inner.active.fetch_sub(1, Ordering::SeqCst);
-        return reject(&mut s, status::BUSY, format!("{} sessions already running", inner.cfg.server.max_sessions));
+    if let Err(reason) = inner.active.reserve(inner.cfg.server.max_sessions) {
+        return reject(&mut s, status::BUSY, reason);
     }
     let mut guard = SlotGuard { inner, sid: None };
-    let slab = hello.slab_size.clamp(MIN_SLAB, MAX_SLAB);
+    let slab = transfer_slab(&inner.cfg.transfer, hello.slab_size);
     let streams = hello.streams.clamp(1, 8);
-    let level = hello.zstd_level.clamp(1, inner.cfg.server.max_zstd_level.max(1));
+    let (level, adaptive_zstd) = session_zstd(&hello, push, inner.cfg.server.max_zstd_level);
     let sid: [u8; 16] = auth::random_bytes();
     let (inbox_tx, inbox_rx) = crossbeam_channel::unbounded();
     let ab = Abort::new();
@@ -490,7 +547,8 @@ fn control_session(inner: &Inner, mut s: TcpStream, ip: IpAddr, pre: &mut PreAut
             drop(sessions);
             return reject(&mut s, status::BUSY, format!("another session is using `{}`", hello.path));
         }
-        let e = Entry { peer: ip, inbox: inbox_tx, abort: ab.clone(), target: target.clone(), push, streams };
+        let e =
+            Entry { peer: ip, inbox: inbox_tx, abort: ab.clone(), target: target.clone(), push, streams, bench: false };
         sessions.insert(sid, e);
     }
     guard.sid = Some(sid);
@@ -524,7 +582,8 @@ fn control_session(inner: &Inner, mut s: TcpStream, ip: IpAddr, pre: &mut PreAut
         slab: slab as usize,
         streams,
         zstd_level: level as i32,
-        t: inner.cfg.transfer.clone(),
+        adaptive_zstd,
+        t: session_transfer(&inner.cfg.transfer, slab as usize),
         ui: inner.ui,
         label: label.clone(),
         stats: Default::default(),
@@ -552,8 +611,325 @@ fn control_session(inner: &Inner, mut s: TcpStream, ip: IpAddr, pre: &mut PreAut
     }
 }
 
-/// Answer a LIST request: HELLO_ACK, the direct children in MANIFEST batches, close.
-fn send_listing(inner: &Inner, mut s: TcpStream, dir: &Path, ip: IpAddr, authed: &Authed) -> Result<()> {
+/// The starting zstd level of a session and, for a pull whose client asks for adaptive zstd
+/// (`client_flag::ADAPTIVE_ZSTD`), the cap the server's sender adapts within: the requested
+/// level clamped to this server's `max_zstd_level`, which is also the cap.
+fn session_zstd(hello: &Hello, push: bool, max_zstd_level: u8) -> (u8, Option<u8>) {
+    let max = max_zstd_level.max(1);
+    let level = hello.zstd_level.clamp(1, max);
+    let adaptive = !push && hello.client_flags & client_flag::ADAPTIVE_ZSTD != 0;
+    (level, adaptive.then_some(max))
+}
+
+/// The 0.3.0 slab size used as the baseline for manual session pool limits.
+const POOL_BASE_SLAB: usize = 4 << 20;
+
+/// Negotiate a slab size that fits the minimum pool size on this server.
+fn transfer_slab(t: &crate::config::TransferConfig, proposed: u32) -> u32 {
+    let slab = proposed.clamp(MIN_SLAB, MAX_SLAB);
+    let budget = t.memory_budget_mib;
+    if t.auto && crate::tune::pool_capacity(slab as usize, budget) < crate::config::MIN_POOL_SLABS {
+        crate::tune::max_pool_slab_mib(budget) << 20
+    } else {
+        slab
+    }
+}
+
+/// Cap the configured pool counts for the negotiated slab size.
+fn session_transfer(t: &crate::config::TransferConfig, slab: usize) -> crate::config::TransferConfig {
+    let mut t = t.clone();
+    let budget = (t.memory_budget_mib as usize).saturating_mul(1 << 20);
+    let cap = |count: usize| {
+        let limit = if t.auto {
+            crate::tune::pool_capacity(slab, t.memory_budget_mib)
+        } else {
+            (count.saturating_mul(POOL_BASE_SLAB).max(budget) / slab).max(crate::config::MIN_POOL_SLABS)
+        };
+        count.min(limit)
+    };
+    t.max_pool_slabs_tx = cap(t.max_pool_slabs_tx);
+    t.max_pool_slabs_rx = cap(t.max_pool_slabs_rx);
+    t
+}
+
+/// Registry target of a BENCH session: relative, so it never overlaps a real (absolute) one.
+const BENCH_TARGET: &str = "<bench>";
+/// How often the server reports its byte count during a BENCH session.
+const BENCH_REPORT_EVERY: Duration = Duration::from_millis(250);
+/// Size of each read or write on a BENCH data connection.
+const BENCH_BUF: usize = 256 << 10;
+
+/// `op::BENCH` (design: auto-tune §3): throwaway bytes on the session's data connections for
+/// at most [`crate::bench::SERVER_LIMIT`]. Upload: read and discard. Download: write a random
+/// buffer over and over. Either way a `BENCH_REPORT` with the byte count goes out every 250 ms.
+fn bench_session(inner: &Inner, mut s: TcpStream, ip: IpAddr, hello: &Hello, authed: &Authed) -> Result<()> {
+    if !(inner.cfg.server.allow_push || inner.cfg.server.allow_pull) {
+        return reject(&mut s, status::DENIED, "transfers are disabled on this server".into());
+    }
+    let upload = match hello.path.as_str() {
+        "upload" => true,
+        "download" => false,
+        other => return reject(&mut s, status::BAD_PATH, format!("unknown measurement direction `{other}`")),
+    };
+    if let Err(reason) = inner.active.reserve(inner.cfg.server.max_sessions) {
+        return reject(&mut s, status::BUSY, reason);
+    }
+    let mut guard = SlotGuard { inner, sid: None };
+    let slab = hello.slab_size.clamp(MIN_SLAB, MAX_SLAB);
+    let streams = hello.streams.clamp(1, 8);
+    let sid: [u8; 16] = auth::random_bytes();
+    let (inbox_tx, inbox_rx) = crossbeam_channel::unbounded();
+    let ab = Abort::new();
+    {
+        let mut sessions = inner.sessions.lock().unwrap();
+        if inner.stopping.load(Ordering::SeqCst) {
+            drop(sessions);
+            return reject(&mut s, status::BUSY, "the server is shutting down".into());
+        }
+        let target = PathBuf::from(BENCH_TARGET);
+        let e = Entry { peer: ip, inbox: inbox_tx, abort: ab.clone(), target, push: false, streams, bench: true };
+        sessions.insert(sid, e);
+    }
+    guard.sid = Some(sid);
+    write_msg(&mut s, &Msg::HelloAck(authed.ok_ack(sid, slab, streams)))?;
+    s.set_read_timeout(None)?;
+    s.set_write_timeout(Some(DATA_WRITE_TIMEOUT))?;
+    let start = Instant::now();
+    let ctrl = Control::spawn(s, ab.clone(), Duration::from_secs(inner.cfg.transfer.heartbeat_timeout_s))?;
+    let st = BenchState::default();
+    let ended = std::thread::scope(|sc| {
+        let (ab, st) = (&ab, &st);
+        std::thread::Builder::new()
+            .name("bench-accept".into())
+            .spawn_scoped(sc, move || bench_accept(sc, inbox_rx, streams, upload, ab, st))
+            .expect("spawn bench thread");
+        let ended = bench_reports(&ctrl, start, st);
+        ab.trigger(format!("measurement ended: {ended}"));
+        ended
+    });
+    let secs = start.elapsed().as_secs_f64();
+    // Free the slot before the client sees the control connection close, so that its next
+    // session finds the slot free.
+    drop(guard);
+    ctrl.close(Duration::from_secs(1));
+    log::info!(
+        "[{ip} bench] {}, {streams} streams: {} in {secs:.1} s ({ended})",
+        if upload { "upload" } else { "download" },
+        crate::telemetry::fmt_bytes(st.bytes.load(Ordering::SeqCst)),
+    );
+    Ok(())
+}
+
+/// What a BENCH session's threads share.
+#[derive(Default)]
+struct BenchState {
+    /// Bytes read (upload) or written (download) on all data connections.
+    bytes: AtomicU64,
+    /// Starting time of the data workers, once all requested connections have bound.
+    data_start: OnceLock<Instant>,
+}
+
+/// A report's `elapsed_ms`: time since all data connections were bound (0 before).
+fn bench_elapsed_ms(data_start: Option<&Instant>, now: Instant) -> u32 {
+    data_start.map_or(0, |t| u32::try_from(now.saturating_duration_since(*t).as_millis()).unwrap_or(u32::MAX))
+}
+
+/// Send a report every [`BENCH_REPORT_EVERY`] until the client finishes, the session fails or
+/// the time limit passes (counted from `start`, the HELLO_ACK). Returns why it ended.
+fn bench_reports(ctrl: &Control, start: Instant, st: &BenchState) -> String {
+    let limit = start + crate::bench::SERVER_LIMIT;
+    let mut next = start + BENCH_REPORT_EVERY;
+    loop {
+        let now = Instant::now();
+        if now >= limit {
+            return "time limit".into();
+        }
+        if now >= next {
+            let elapsed_ms = bench_elapsed_ms(st.data_start.get(), now);
+            let bytes = if elapsed_ms == 0 { 0 } else { st.bytes.load(Ordering::SeqCst) };
+            let report = Msg::BenchReport { elapsed_ms, bytes };
+            if let Err(e) = ctrl.send(report) {
+                return format!("{e:#}");
+            }
+            next = now + BENCH_REPORT_EVERY;
+            continue;
+        }
+        match ctrl.recv_timeout(next.min(limit) - now) {
+            Ok(None) => {}
+            Ok(Some(Msg::Finish(_))) => return "finished by the client".into(),
+            Ok(Some(Msg::FileResult { file_id: SESSION_FID, message, .. })) => {
+                return format!("the client failed: {message}");
+            }
+            Ok(Some(m)) => return format!("unexpected {} from the client", m.type_name()),
+            Err(e) => return format!("{e:#}"),
+        }
+    }
+}
+
+/// Start one worker per index once the client has bound all requested connections.
+fn bench_accept<'s>(
+    sc: &'s std::thread::Scope<'s, '_>,
+    inbox: Receiver<(u8, TcpStream)>,
+    streams: u8,
+    upload: bool,
+    ab: &'s Abort,
+    st: &'s BenchState,
+) {
+    let mut sockets: Vec<Option<TcpStream>> = (0..streams).map(|_| None).collect();
+    let mut remaining = streams;
+    while let Ok(Some((idx, s))) = crate::abort::recv(&inbox, ab) {
+        if ab.is_set() || remaining == 0 || sockets.get(idx as usize).is_none_or(Option::is_some) {
+            net::reset(s);
+            continue;
+        }
+        if let Err(e) = ab.try_register(Slot::Data(idx), &s) {
+            ab.trigger(format!("data stream {idx}: {e}"));
+            net::reset(s);
+            break;
+        }
+        sockets[idx as usize] = Some(s);
+        remaining -= 1;
+        if remaining == 0 {
+            let _ = st.data_start.set(Instant::now());
+            for (idx, s) in sockets.iter_mut().enumerate() {
+                let s = s.take().expect("all measurement streams are bound");
+                let bytes = &st.bytes;
+                let spawned =
+                    std::thread::Builder::new().name(format!("bench-data-{idx}")).spawn_scoped(sc, move || {
+                        if let Err(e) = bench_stream(s, upload, bytes)
+                            && !ab.is_set()
+                        {
+                            ab.trigger(format!("data stream {idx}: {e}"));
+                        }
+                    });
+                if let Err(e) = spawned {
+                    ab.trigger(format!("data stream {idx}: {e}"));
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Upload: read and discard until the client closes. Download: write until the socket fails.
+fn bench_stream(mut s: TcpStream, upload: bool, bytes: &AtomicU64) -> std::io::Result<()> {
+    if upload {
+        let mut buf = vec![0u8; BENCH_BUF];
+        loop {
+            match s.read(&mut buf) {
+                Ok(0) => return Ok(()),
+                Ok(n) => {
+                    bytes.fetch_add(n as u64, Ordering::SeqCst);
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+    } else {
+        let mut buf = vec![0u8; BENCH_BUF];
+        getrandom::getrandom(&mut buf).map_err(|e| std::io::Error::other(e.to_string()))?;
+        loop {
+            match s.write(&buf) {
+                Ok(0) => return Err(ErrorKind::WriteZero.into()),
+                Ok(n) => {
+                    bytes.fetch_add(n as u64, Ordering::SeqCst);
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+/// Most folder-size walks at once, across all LIST connections of the server.
+const MAX_SIZE_WALKS: usize = 2;
+/// How often a folder walk reports its totals so far.
+const SIZE_REPORT_EVERY: Duration = Duration::from_millis(250);
+/// Longest wait for a walk slot, or for transfers to end, between two HEARTBEATs (they go
+/// out at least every second).
+const SIZE_SLOT_WAIT: Duration = Duration::from_millis(900);
+/// How often a walk waiting for transfers to end looks again.
+const SIZE_TRANSFER_POLL: Duration = Duration::from_millis(50);
+/// A client that stops reading folder sizes for this long is dropped.
+const SIZE_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The server-wide folder-size walk slots. A walk holds one for a single slice, then queues
+/// again at the back; slots go to the longest-waiting connection first, so many walks take
+/// turns and a small folder is not stuck behind big ones.
+#[derive(Default)]
+struct WalkSlots {
+    queue: Mutex<WalkQueue>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct WalkQueue {
+    /// Slots in use.
+    busy: usize,
+    /// Tickets waiting for a slot, longest-waiting first.
+    waiting: std::collections::VecDeque<u64>,
+    next_ticket: u64,
+}
+
+impl WalkSlots {
+    /// A place at the back of the queue for a slot.
+    fn queue_up(&self) -> WalkTicket<'_> {
+        let mut q = self.queue.lock().unwrap();
+        let id = q.next_ticket;
+        q.next_ticket += 1;
+        q.waiting.push_back(id);
+        WalkTicket { slots: self, id: Some(id) }
+    }
+}
+
+/// A place in the queue for a walk slot; dropping it leaves the queue.
+struct WalkTicket<'a> {
+    slots: &'a WalkSlots,
+    /// `None` once the ticket was turned into a slot.
+    id: Option<u64>,
+}
+
+impl<'a> WalkTicket<'a> {
+    /// The slot, once this ticket is first in the queue and one is free, waiting up to `wait`.
+    fn take(&mut self, wait: Duration) -> Option<WalkSlot<'a>> {
+        let id = self.id?;
+        let ready = |q: &WalkQueue| q.busy < MAX_SIZE_WALKS && q.waiting.front() == Some(&id);
+        let q = self.slots.queue.lock().unwrap();
+        let (mut q, _) = self.slots.changed.wait_timeout_while(q, wait, |q| !ready(q)).unwrap();
+        if !ready(&q) {
+            return None;
+        }
+        q.waiting.pop_front();
+        q.busy += 1;
+        self.id = None;
+        // The next in the queue may take another free slot.
+        self.slots.changed.notify_all();
+        Some(WalkSlot(self.slots))
+    }
+}
+
+impl Drop for WalkTicket<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.id {
+            self.slots.queue.lock().unwrap().waiting.retain(|t| *t != id);
+            self.slots.changed.notify_all();
+        }
+    }
+}
+
+/// A walk slot, given back on drop (so on every exit path).
+struct WalkSlot<'a>(&'a WalkSlots);
+
+impl Drop for WalkSlot<'_> {
+    fn drop(&mut self) {
+        self.0.queue.lock().unwrap().busy -= 1;
+        self.0.changed.notify_all();
+    }
+}
+
+/// Answer a LIST request: HELLO_ACK, the direct children in MANIFEST batches, with `sizes`
+/// the size of each listed folder (`client_flag::DIR_SIZES`), close.
+fn send_listing(inner: &Inner, mut s: TcpStream, dir: &Path, ip: IpAddr, authed: &Authed, sizes: bool) -> Result<()> {
     let (entries, total) = match list_dir(dir, inner.cfg.dev.list_limit.unwrap_or(LIST_LIMIT)) {
         Ok(x) => x,
         Err(e) => return reject(&mut s, status::BAD_PATH, format!("cannot list `{}`: {e}", pathutil::display(dir))),
@@ -570,9 +946,85 @@ fn send_listing(inner: &Inner, mut s: TcpStream, dir: &Path, ip: IpAddr, authed:
         }
         write_msg(&mut s, &Msg::Manifest { seq: i as u32, is_final: last, entries: b.to_vec() })?;
     }
-    let _ = s.shutdown(std::net::Shutdown::Write);
     log::debug!("{ip}: listed {} ({} of {total} entries)", pathutil::display(dir), entries.len());
+    if sizes {
+        // A client that went away or stopped reading only ends this connection.
+        if let Err(e) = send_sizes(inner, &mut s, dir, &entries) {
+            log::debug!("{ip}: folder sizes of {} stopped: {e:#}", pathutil::display(dir));
+        }
+    }
+    let _ = s.shutdown(std::net::Shutdown::Write);
     Ok(())
+}
+
+/// After a listing with `client_flag::DIR_SIZES`: walk each listed folder in turn, a slice per
+/// turn (see [`walk_turn`]) in thread background mode, and send its totals in DIR_SIZE
+/// messages, every [`SIZE_REPORT_EVERY`] and once done. Returns early when the server stops;
+/// fails when a write fails.
+fn send_sizes(inner: &Inner, s: &mut TcpStream, dir: &Path, entries: &[FileEntry]) -> Result<()> {
+    s.set_write_timeout(Some(SIZE_WRITE_TIMEOUT))?;
+    // Lowest CPU and I/O priority: walks give way to transfers and everything else.
+    let _background = crate::dirsize::BackgroundGuard::enter();
+    let slow = inner.cfg.dev.dir_size_slow_ms.map(Duration::from_millis);
+    let send = |s: &mut TcpStream, file_id: u32, d: crate::dirsize::DirSize| {
+        write_msg(s, &Msg::DirSize { file_id, bytes: d.bytes, files: d.files, done: d.done, partial: d.partial })
+    };
+    for e in entries.iter().filter(|e| e.is_dir()) {
+        let path = dir.join(&e.rel_path);
+        // Replaced by a link or junction since the listing: not followed, so empty.
+        let redirects = std::fs::symlink_metadata(&path)
+            .is_ok_and(|md| !matches!(crate::fsio::metadata_redirects(&path, &md), Ok(false)));
+        if redirects {
+            send(s, e.file_id, crate::dirsize::DirSize { done: true, ..Default::default() })?;
+            continue;
+        }
+        let mut walker = crate::dirsize::Walker::new(&path);
+        loop {
+            let Some(slot) = walk_turn(inner, s)? else { return Ok(()) };
+            let size = walker.step(if slow.is_some() { Duration::ZERO } else { SIZE_REPORT_EVERY });
+            if let Some(pause) = slow.filter(|_| !size.done) {
+                // A slow disk: the slice takes that long.
+                std::thread::sleep(pause);
+            }
+            // Give the slot back before writing: a slow reader holds up only its own walk.
+            drop(slot);
+            send(s, e.file_id, size)?;
+            if size.done {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Wait for this connection's turn to walk one slice: no transfer session running (walks give
+/// way to transfers) and a walk slot free, first come first served. Sends a HEARTBEAT at least
+/// every second while waiting. `None` when the server stops.
+fn walk_turn<'a>(inner: &'a Inner, s: &mut TcpStream) -> Result<Option<WalkSlot<'a>>> {
+    let stopping = || inner.stopping.load(Ordering::SeqCst);
+    let transfers = || inner.active.count() > 0;
+    let mut ticket = inner.walks.queue_up();
+    let mut wait = Duration::ZERO;
+    loop {
+        if stopping() {
+            return Ok(None);
+        }
+        if transfers() {
+            let until = Instant::now() + wait;
+            while transfers() && !stopping() && Instant::now() < until {
+                std::thread::sleep(SIZE_TRANSFER_POLL);
+            }
+        } else if let Some(slot) = ticket.take(wait) {
+            if !transfers() {
+                return Ok(Some(slot));
+            }
+            // A transfer started while this walk waited for the slot: it goes first.
+            drop(slot);
+            ticket = inner.walks.queue_up();
+        }
+        write_msg(s, &Msg::Heartbeat(crate::control::now_ms()))?;
+        wait = SIZE_SLOT_WAIT;
+    }
 }
 
 /// Direct children of `dir`, folders first, then by name ignoring case; links, junctions and
@@ -582,11 +1034,13 @@ pub fn list_dir(dir: &Path, limit: usize) -> std::io::Result<(Vec<FileEntry>, u6
     for ent in std::fs::read_dir(dir)? {
         let Ok(ent) = ent else { continue };
         let Ok(name) = ent.file_name().into_string() else { continue };
-        let Ok(ft) = ent.file_type() else { continue };
-        if ft.is_symlink() || pathutil::is_transfer_temp(&name) {
+        if pathutil::names_transfer_temp(&name) {
             continue;
         }
         let Ok(md) = ent.metadata() else { continue };
+        if !matches!(crate::fsio::metadata_redirects(&ent.path(), &md), Ok(false)) {
+            continue;
+        }
         let is_dir = md.is_dir();
         all.push(FileEntry {
             file_id: 0,
@@ -644,6 +1098,152 @@ mod tests {
         let server = Server::bind(cfg.clone(), Ui::Quiet).unwrap();
         cfg.port = server.local_addrs()[0].port();
         (server, cfg, dir)
+    }
+
+    #[test]
+    fn updating_cannot_stop_an_active_remote_transfer_or_admit_one_after_the_idle_check() {
+        let (server, cfg, dir) = test_server("update-active-peer");
+        let gate = server.inner.active.clone();
+        let (stop, stopped) = crossbeam_channel::bounded(1);
+        let serving = std::thread::spawn(move || server.run(stopped));
+        let local = dir.join("download");
+        std::fs::create_dir(&local).unwrap();
+        std::fs::write(local.join("report.txt"), b"old").unwrap();
+        std::fs::write(Path::new(&cfg.server.root).join("report.txt"), b"complete file").unwrap();
+        let opts = Options { ui: Some(Ui::Quiet), ..Default::default() };
+        std::thread::scope(|scope| {
+            let (asked, ready) = crossbeam_channel::bounded(1);
+            let (approve, answer) = crossbeam_channel::bounded(1);
+            let ask = Options {
+                on_conflict: OnConflict::Ask(Arc::new(move |conflicts| {
+                    asked.send(()).unwrap();
+                    answer.recv_timeout(Duration::from_secs(10)).unwrap();
+                    Ok(vec![true; conflicts.len()])
+                })),
+                ..opts.clone()
+            };
+            let (cfg, local) = (&cfg, &local);
+            let pull =
+                scope.spawn(move || client::pull(cfg, "127.0.0.1", "report.txt", &local.to_string_lossy(), &ask));
+            ready.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert!(!gate.close_if_idle(), "the updater must leave the service running");
+            approve.send(()).unwrap();
+            assert!(pull.join().unwrap().unwrap().ok());
+        });
+        assert_eq!(std::fs::read(local.join("report.txt")).unwrap(), b"complete file");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !gate.close_if_idle() {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        let error = client::pull(&cfg, "127.0.0.1", "report.txt", &local.to_string_lossy(), &opts).unwrap_err();
+        assert_eq!(error.downcast_ref::<crate::client::Refused>().unwrap().status, status::BUSY);
+        drop(stop);
+        serving.join().unwrap().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn folder_sizes_take_no_session_slot_and_do_not_hold_an_update_back() {
+        let dir = std::env::temp_dir().join(format!("tailpipe-sizes-gate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("root");
+        for i in 0..400 {
+            let f = root.join(format!("big/s{}/f{i}.txt", i % 4));
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, b"x").unwrap();
+        }
+        let mut cfg = Config {
+            psk: "42".repeat(32),
+            port: 0,
+            server: crate::config::ServerConfig {
+                root: root.to_string_lossy().into_owned(),
+                bind: vec!["127.0.0.1".into()],
+                max_sessions: 1,
+                ..Default::default()
+            },
+            dev: crate::config::DevConfig { allow_loopback: true, dir_size_slow_ms: Some(500), ..Default::default() },
+            ..Default::default()
+        };
+        let server = Server::bind(cfg.clone(), Ui::Quiet).unwrap();
+        cfg.port = server.local_addrs()[0].port();
+        let gate = server.inner.active.clone();
+        let (stop, stopped) = crossbeam_channel::bounded(1);
+        let serving = std::thread::spawn(move || server.run(stopped));
+        let (_, mut sizes) = client::list_sized(&cfg, "127.0.0.1", "").unwrap();
+        match sizes.next_event() {
+            crate::dirsize::SizeEvent::Size(name, s) => assert!(name == "big" && !s.done, "{name} {s:?}"),
+            e => panic!("expected the first size of big, got {e:?}"),
+        }
+        // Mid-walk: the only session slot is free and the server counts as idle.
+        assert_eq!(gate.count(), 0);
+        assert!(gate.close_if_idle(), "a folder walk must not hold an update back");
+        drop(sizes);
+        drop(stop);
+        serving.join().unwrap().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn folder_walks_pause_while_a_transfer_runs() {
+        use crate::dirsize::SizeEvent;
+        let dir = std::env::temp_dir().join(format!("tailpipe-sizes-yield-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("root");
+        for i in 0..400 {
+            let f = root.join(format!("big/s{}/f{i}.txt", i % 4));
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, b"x").unwrap();
+        }
+        let mut cfg = Config {
+            psk: "42".repeat(32),
+            port: 0,
+            server: crate::config::ServerConfig {
+                root: root.to_string_lossy().into_owned(),
+                bind: vec!["127.0.0.1".into()],
+                ..Default::default()
+            },
+            dev: crate::config::DevConfig { allow_loopback: true, dir_size_slow_ms: Some(100), ..Default::default() },
+            ..Default::default()
+        };
+        let server = Server::bind(cfg.clone(), Ui::Quiet).unwrap();
+        cfg.port = server.local_addrs()[0].port();
+        let gate = server.inner.active.clone();
+        let (stop, stopped) = crossbeam_channel::bounded(1);
+        let serving = std::thread::spawn(move || server.run(stopped));
+        let (_, mut sizes) = client::list_sized(&cfg, "127.0.0.1", "").unwrap();
+        assert!(matches!(sizes.next_event(), SizeEvent::Size(_, s) if !s.done));
+        // A transfer session starts: no new slices, only heartbeats.
+        gate.reserve(4).unwrap();
+        let t = Instant::now();
+        let (mut waiting, mut sized) = (0, Vec::new());
+        while t.elapsed() < Duration::from_millis(2500) {
+            match sizes.next_event() {
+                SizeEvent::Waiting => waiting += 1,
+                SizeEvent::Size(_, s) => sized.push((t.elapsed(), s)),
+                SizeEvent::End => panic!("the stream ended"),
+            }
+        }
+        // At most the slice already under way when the session started.
+        assert!(
+            sized.len() <= 1 && sized.iter().all(|(at, _)| *at < Duration::from_millis(300)),
+            "sizes during the transfer: {sized:?}"
+        );
+        assert!(waiting >= 2, "{waiting} heartbeats in 2.5 s");
+        // The session ends: the walk goes on.
+        gate.0.lock().unwrap().active -= 1;
+        let t = Instant::now();
+        loop {
+            match sizes.next_event() {
+                SizeEvent::Waiting => assert!(t.elapsed() < Duration::from_secs(2), "still waiting"),
+                SizeEvent::Size(..) => break,
+                SizeEvent::End => panic!("the stream ended"),
+            }
+        }
+        drop(sizes);
+        drop(stop);
+        serving.join().unwrap().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -711,7 +1311,7 @@ mod tests {
                 let abandoned = scope.spawn(move || transfer(cfg, &ask));
                 question.recv_timeout(Duration::from_secs(10)).expect("the client did not open a conflict dialog");
                 let deadline = Instant::now() + Duration::from_secs(8);
-                while active.active.load(Ordering::SeqCst) > 0 {
+                while active.active.count() > 0 {
                     assert!(Instant::now() < deadline, "the unanswered dialog still holds a session slot");
                     std::thread::sleep(Duration::from_millis(20));
                 }
@@ -820,5 +1420,109 @@ mod tests {
         let (photos, upper) = (Path::new(r"C:\share\Photos"), Path::new(r"C:\share\photos\2024"));
         assert_eq!(collides(photos, true, upper, true), cfg!(windows));
         assert_eq!(collides(Path::new(r"C:\share\PHOTOS"), true, photos, false), cfg!(windows));
+    }
+
+    #[test]
+    fn big_client_slabs_do_not_multiply_the_server_pools() {
+        let t = crate::config::TransferConfig::default(); // 64 / 96 slabs, budget 256 MiB
+        let pools = |t: &crate::config::TransferConfig, slab_mib: u32| {
+            let slab = transfer_slab(t, slab_mib << 20);
+            let s = session_transfer(t, slab as usize);
+            s.validate().unwrap();
+            (slab >> 20, s.max_pool_slabs_tx, s.max_pool_slabs_rx)
+        };
+        assert_eq!(pools(&t, 1), (1, 64, 96));
+        assert_eq!(pools(&t, 4), (4, 63, 63));
+        assert_eq!(pools(&t, 8), (8, 31, 31));
+        assert_eq!(pools(&t, 16), (16, 15, 15));
+        // A bigger budget allows more, never more than configured.
+        let big = crate::config::TransferConfig { memory_budget_mib: 1024, ..t.clone() };
+        assert_eq!(pools(&big, 16), (16, 63, 63));
+        let small = crate::config::TransferConfig { memory_budget_mib: 64, ..t.clone() };
+        assert_eq!(pools(&small, 16), (7, 9, 9));
+        let manual = crate::config::TransferConfig { auto: false, ..small };
+        assert_eq!(pools(&manual, 16), (16, 16, 24));
+        // Only the pools change.
+        let s = session_transfer(&t, 16 << 20);
+        assert_eq!(
+            format!("{:?}", crate::config::TransferConfig { max_pool_slabs_tx: 64, max_pool_slabs_rx: 96, ..s }),
+            format!("{t:?}")
+        );
+    }
+
+    #[test]
+    fn adaptive_pull_never_exceeds_the_server_cap() {
+        let hello = |level: u8, flags: u32| Hello {
+            proto_ver: PROTO_VER,
+            slab_size: 4 << 20,
+            streams: 4,
+            zstd_level: level,
+            client_flags: flags,
+            op: op::PULL,
+            namespace: String::new(),
+            path: String::new(),
+        };
+        let adaptive = client_flag::ADAPTIVE_ZSTD;
+        assert_eq!(session_zstd(&hello(9, adaptive), false, 3), (3, Some(3)));
+        assert_eq!(session_zstd(&hello(1, adaptive), false, 3), (1, Some(3)));
+        assert_eq!(session_zstd(&hello(6, 0), false, 3), (3, None), "an old client: fixed level");
+        assert_eq!(session_zstd(&hello(6, adaptive), true, 3), (3, None), "a push: the client adapts");
+        assert_eq!(session_zstd(&hello(0, adaptive), false, 0), (1, Some(1)));
+        // The sender's controller, always network-bound, stays within the cap.
+        let (mut level, cap) = session_zstd(&hello(1, adaptive), false, 3);
+        let cap = cap.unwrap();
+        for _ in 0..10 {
+            level = crate::sender::next_level(level, cap, 1.0, 0.0, 5);
+            assert!(level <= 3, "{level}");
+        }
+        assert_eq!(level, 3);
+    }
+
+    /// A connected loopback pair: (client side, server side).
+    fn pair() -> (TcpStream, TcpStream) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (s, _) = l.accept().unwrap();
+        (c, s)
+    }
+
+    #[test]
+    fn bench_reports_count_from_the_data_start() {
+        let (mut client, srv) = pair();
+        let ab = Abort::new();
+        let ctrl = Control::spawn(srv, ab.clone(), Duration::from_secs(10)).unwrap();
+        let st = BenchState::default();
+        let start = Instant::now();
+        let reports = std::thread::scope(|sc| {
+            let data_start = &st.data_start;
+            sc.spawn(move || {
+                // The client dials its streams for a while after HELLO_ACK.
+                std::thread::sleep(Duration::from_millis(400));
+                let _ = data_start.set(Instant::now());
+            });
+            let reader = sc.spawn(move || {
+                let mut got = Vec::new();
+                while got.len() < 3 {
+                    if let Msg::BenchReport { elapsed_ms, .. } = crate::proto::read_msg(&mut client).unwrap() {
+                        got.push(elapsed_ms);
+                    }
+                }
+                write_msg(
+                    &mut client,
+                    &Msg::Finish(crate::proto::SessionTotals { files: 0, raw_bytes: 0, wire_bytes: 0 }),
+                )
+                .unwrap();
+                (got, client)
+            });
+            let ended = bench_reports(&ctrl, start, &st);
+            assert_eq!(ended, "finished by the client");
+            reader.join().unwrap()
+        });
+        let (got, _client) = reports;
+        // At 250 ms nothing is bound yet; at 500 and 750 ms the bind was about 400 ms in.
+        assert_eq!(got[0], 0, "{got:?}");
+        assert!((50..=250).contains(&got[1]), "{got:?}");
+        assert!((300..=500).contains(&got[2]), "{got:?}");
+        ctrl.close(Duration::from_millis(100));
     }
 }

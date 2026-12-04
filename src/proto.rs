@@ -50,6 +50,20 @@ pub mod msg {
     pub const RESOLVE: u8 = 0x0D;
     /// Receiver -> sender (PULL): the client is waiting for a user decision before sending DIFF.
     pub const CONFLICT_PENDING: u8 = 0x0E;
+    /// Server -> client during `op::BENCH`: `ElapsedMs(4B)` `Bytes(8B)`, every 250 ms.
+    pub const BENCH_REPORT: u8 = 0x0F;
+    /// Server -> client after a LIST with `client_flag::DIR_SIZES` (0.4.1): `FileID(4B)`
+    /// `Bytes(8B)` `Files(8B)` `Flags(1B)` (bit 0 done, bit 1 partial), the size of a listed
+    /// folder so far.
+    pub const DIR_SIZE: u8 = 0x10;
+}
+
+/// `msg::DIR_SIZE` flags byte; any other bit set makes the message malformed.
+pub mod dir_size_flag {
+    /// The folder is finished.
+    pub const DONE: u8 = 0x1;
+    /// Some folder below could not be read, so the totals are a lower bound.
+    pub const PARTIAL: u8 = 0x2;
 }
 
 /// Control frame header flags.
@@ -92,6 +106,13 @@ pub mod action {
 pub mod client_flag {
     /// Mark would-be overwrites as `action::CONFLICT` and ask before applying the diff.
     pub const ASK_CONFLICTS: u32 = 0x1;
+    /// The sender may move its zstd level between 1 and its own cap, starting at
+    /// `HELLO.zstd_level` (0.4.0). Older servers ignore the bit and keep the level fixed.
+    pub const ADAPTIVE_ZSTD: u32 = 0x2;
+    /// With `op::LIST`: after the final MANIFEST_BATCH, go on with the size of each listed
+    /// folder in `DIR_SIZE` messages (0.4.1). Older servers ignore the bit and close after
+    /// the listing.
+    pub const DIR_SIZES: u32 = 0x4;
 }
 
 pub mod attr {
@@ -105,8 +126,12 @@ pub mod op {
     pub const PUSH: u8 = 1;
     /// Client receives files from the server.
     pub const PULL: u8 = 2;
-    /// Extension: one-level folder listing (MANIFEST_BATCH of direct children, then close).
+    /// Extension: one-level folder listing (MANIFEST_BATCH of direct children, then close;
+    /// with `client_flag::DIR_SIZES` the listed folders' DIR_SIZE messages come before the close).
     pub const LIST: u8 = 3;
+    /// Extension (0.4.0): bandwidth measurement. `HELLO.path` is `"upload"` or `"download"`
+    /// (seen from the client); data connections carry throwaway bytes, see `crate::bench`.
+    pub const BENCH: u8 = 4;
 }
 
 /// HELLO_ACK status codes.
@@ -366,6 +391,22 @@ pub enum Msg {
     Conflicts(Vec<ConflictInfo>),
     Resolve(Vec<u32>),
     ConflictPending,
+    /// `op::BENCH`, server -> client: time since the session was accepted and the bytes
+    /// received (upload) or written (download) so far on all data connections.
+    BenchReport {
+        elapsed_ms: u32,
+        bytes: u64,
+    },
+    /// After a LIST with `client_flag::DIR_SIZES`, server -> client: everything below the
+    /// listed folder `file_id` (its MANIFEST FileID) so far; `done` once that folder is
+    /// finished; `partial` when some folder below could not be read (a lower bound).
+    DirSize {
+        file_id: u32,
+        bytes: u64,
+        files: u64,
+        done: bool,
+        partial: bool,
+    },
 }
 
 impl Msg {
@@ -385,6 +426,8 @@ impl Msg {
             Msg::Conflicts(_) => "CONFLICTS",
             Msg::Resolve(_) => "RESOLVE",
             Msg::ConflictPending => "CONFLICT_PENDING",
+            Msg::BenchReport { .. } => "BENCH_REPORT",
+            Msg::DirSize { .. } => "DIR_SIZE",
         }
     }
 
@@ -479,6 +522,16 @@ impl Msg {
                 msg::RESOLVE
             }
             Msg::ConflictPending => msg::CONFLICT_PENDING,
+            Msg::BenchReport { elapsed_ms, bytes } => {
+                b.u32(*elapsed_ms).u64(*bytes);
+                msg::BENCH_REPORT
+            }
+            Msg::DirSize { file_id, bytes, files, done, partial } => {
+                let flags =
+                    if *done { dir_size_flag::DONE } else { 0 } | if *partial { dir_size_flag::PARTIAL } else { 0 };
+                b.u32(*file_id).u64(*bytes).u64(*files).u8(flags);
+                msg::DIR_SIZE
+            }
         };
         ensure!(b.0.len() <= MAX_CTRL_PAYLOAD, "control payload too large");
         Ok((t, flags, b.0))
@@ -594,6 +647,16 @@ impl Msg {
                 Msg::Resolve(v)
             }
             msg::CONFLICT_PENDING => Msg::ConflictPending,
+            msg::BENCH_REPORT => Msg::BenchReport { elapsed_ms: c.u32()?, bytes: c.u64()? },
+            msg::DIR_SIZE => {
+                let (file_id, bytes, files) = (c.u32()?, c.u64()?, c.u64()?);
+                let flags = c.u8()?;
+                let known = dir_size_flag::DONE | dir_size_flag::PARTIAL;
+                ensure!(flags & !known == 0, "DIR_SIZE flags 0x{flags:02x} has unknown bits");
+                let done = flags & dir_size_flag::DONE != 0;
+                let partial = flags & dir_size_flag::PARTIAL != 0;
+                Msg::DirSize { file_id, bytes, files, done, partial }
+            }
             other => bail!("unknown control message type 0x{other:02x}"),
         };
         c.finish()?;
@@ -808,6 +871,38 @@ mod tests {
         huge[..4].copy_from_slice(&1000u32.to_le_bytes());
         assert!(Msg::decode(t, f, &huge).is_err());
         assert_eq!(Msg::Resolve(vec![1]).encode().unwrap().0, msg::RESOLVE);
+    }
+
+    #[test]
+    fn bench_report_roundtrip() {
+        roundtrip(Msg::BenchReport { elapsed_ms: 250, bytes: 7 << 20 });
+        roundtrip(Msg::BenchReport { elapsed_ms: u32::MAX, bytes: u64::MAX });
+        let (t, f, payload) = Msg::BenchReport { elapsed_ms: 1, bytes: 2 }.encode().unwrap();
+        assert_eq!((t, f, payload.len()), (msg::BENCH_REPORT, 0, 12));
+        assert!(Msg::decode(t, f, &payload[..11]).is_err());
+    }
+
+    #[test]
+    fn dir_size_roundtrip() {
+        let size = |file_id, bytes, files, done, partial| Msg::DirSize { file_id, bytes, files, done, partial };
+        roundtrip(size(0, 0, 0, false, false));
+        roundtrip(size(7, 5 << 40, 123_456, true, false));
+        roundtrip(size(8, 5, 6, false, true));
+        roundtrip(size(u32::MAX, u64::MAX, u64::MAX, true, true));
+        let flags = |done, partial| size(1, 2, 3, done, partial).encode().unwrap().2[20];
+        assert_eq!([flags(false, false), flags(true, false), flags(false, true), flags(true, true)], [0, 1, 2, 3]);
+        let (t, f, payload) = size(1, 2, 3, true, false).encode().unwrap();
+        assert_eq!((t, f, payload.len()), (msg::DIR_SIZE, 0, 21));
+        assert!(Msg::decode(t, f, &payload[..20]).is_err(), "short payload");
+        for bit in 2..8 {
+            let mut bad = payload.clone();
+            bad[20] |= 1 << bit;
+            let e = Msg::decode(t, f, &bad).unwrap_err();
+            assert!(format!("{e:#}").contains("flags"), "{e:#}");
+        }
+        let mut long = payload;
+        long.push(0);
+        assert!(Msg::decode(t, f, &long).is_err(), "trailing byte");
     }
 
     #[test]

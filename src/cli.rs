@@ -62,6 +62,11 @@ enum Cmd {
         #[command(flatten)]
         x: XferArgs,
     },
+    /// Measure CPU and bandwidth to HOST and store them for automatic mode (about 10 s)
+    Bench {
+        /// The peer to measure (the same host name or address used for push/pull)
+        host: String,
+    },
     /// Show this machine's Tailscale addresses
     Addrs,
     /// Manage the Windows service
@@ -282,6 +287,11 @@ fn run(cli: Cli) -> Result<ExitCode> {
             r?;
             Ok(ExitCode::SUCCESS)
         }
+        Cmd::Bench { host } => {
+            let (cfg, _) = load(&cli)?;
+            bench(&cfg, host)?;
+            Ok(ExitCode::SUCCESS)
+        }
         Cmd::Push { source, dest, x } => {
             let (cfg, _) = load(&cli)?;
             if let Location::Remote { .. } = parse_location(source) {
@@ -337,12 +347,10 @@ fn run(cli: Cli) -> Result<ExitCode> {
 #[cfg(windows)]
 fn service_install(config_path: &std::path::Path) -> Result<()> {
     use tailpipe::service::{self as svc, FIREWALL_RULE, SERVICE_NAME};
-    let cfg = config::Config::load(config_path)?;
-    if cfg.server.root.trim().is_empty() {
-        bail!("set server.root in {} before installing the service", config_path.display());
+    let (exe, abs, cfg, notes) = tailpipe::install::prepare_cli_service(config_path)?;
+    for note in notes {
+        eprintln!("{note}");
     }
-    let abs = std::path::absolute(config_path)?;
-    let exe = std::env::current_exe()?;
     let args = vec!["--config".into(), abs.clone().into_os_string(), "service".into(), "run".into()];
     svc::install_service(&exe, args)?;
     println!("service `{SERVICE_NAME}` installed (config: {})", abs.display());
@@ -352,6 +360,55 @@ fn service_install(config_path: &std::path::Path) -> Result<()> {
     }
     svc::start_service(SERVICE_NAME)?;
     println!("service started; log: {}", config::log_path(&cfg, &abs).display());
+    Ok(())
+}
+
+/// `bench <HOST>`: measure, store and show what automatic mode will use.
+fn bench(cfg: &Config, host: &str) -> Result<()> {
+    use tailpipe::bench::{self as b, DirResult};
+    use tailpipe::tune::{self, Profile, Store};
+    println!("measuring zstd speed on this machine...");
+    let cpu = tune::cpu_bench();
+    let steps = ["upload, 1 stream", "upload, 4 streams", "download, 1 stream", "download, 4 streams"];
+    println!("measuring the network to {host} (about 10 s)...");
+    let (net, ip) = b::network_with_peer(cfg, host, &tailpipe::abort::Abort::new(), |step| {
+        let what = steps.get(step as usize - 1).copied().unwrap_or("");
+        println!("  step {step}/4: {what}");
+    })?;
+    let measured_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or_default();
+    let profile = Profile { measured_at, version: env!("CARGO_PKG_VERSION").into(), net, cpu };
+    let store = Store::open(&Store::default_path());
+    store.put_for_peer(host, ip, &profile)?;
+
+    let mbps = |bps: f64| format!("{:.1} MB/s", bps / 1e6);
+    let line = |name: &str, d: &DirResult| {
+        let retrans = match d.four.retrans_pct.or(d.one.retrans_pct) {
+            Some(r) => format!(", {r:.1}% retransmitted"),
+            None => String::new(),
+        };
+        println!(
+            "{name}: 1 stream {}, 4 streams {}, RTT {:.1} ms{retrans}",
+            mbps(d.one.bytes_per_sec),
+            mbps(d.four.bytes_per_sec),
+            d.one.rtt_ms.min(d.four.rtt_ms)
+        );
+    };
+    line("upload  ", &profile.net.up);
+    line("download", &profile.net.down);
+    let speeds: Vec<String> = profile.cpu.zstd_mbps.iter().map(|(l, m)| format!("level {l} {m:.0} MB/s")).collect();
+    println!("CPU: {} logical processors; zstd per thread: {}", profile.cpu.cores, speeds.join(", "));
+    println!("saved to {}", store.path().display());
+    println!("push parameters: {}", tune::choose(Some(&profile), true, &cfg.transfer));
+    println!(
+        "pull parameters: {} (the server caps zstd at its own max_zstd_level)",
+        tune::choose(Some(&profile), false, &cfg.transfer)
+    );
+    if !cfg.transfer.auto {
+        println!("note: transfer.auto is off in the config, so transfers use the [transfer] values instead");
+    }
     Ok(())
 }
 

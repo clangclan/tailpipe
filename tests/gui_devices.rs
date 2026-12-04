@@ -289,7 +289,9 @@ impl egui::DroppedFile for Dropped {
 fn drop_file(h: &mut Harness<'static, App>, path: PathBuf) {
     h.input_mut().dropped_files.push(Arc::new(Dropped(path)));
     h.step();
-    h.run();
+    // Not `run()`: a busy queue asks for a repaint every 250 ms, which the
+    // harness's 250 ms step turns into "now", so `run()` would wait on the job.
+    h.run_steps(2);
 }
 
 /// R15: dropping a whole drive says why nothing happens.

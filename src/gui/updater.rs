@@ -1,8 +1,7 @@
 //! The top bar's update button: background checks, then one click downloads, installs (one
 //! UAC prompt) and hands over to the new copy (docs/superpowers/specs/2026-12-04-release-updates-design.md).
 
-use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -10,7 +9,7 @@ use std::time::Duration;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use eframe::egui;
 
-use crate::update::{Manifest, Source};
+use crate::update::{Manifest, Source, Staging};
 
 /// The first check, after start.
 const FIRST_CHECK: Duration = Duration::from_secs(5);
@@ -37,18 +36,15 @@ pub enum State {
 
 /// What the background threads report.
 #[derive(Debug)]
-pub enum Event {
+enum Event {
     /// A check found this newer release.
     Found(Manifest),
     Progress {
         done: u64,
         total: u64,
     },
-    /// Everything is in `dir`; `exe` is the new `tailpipe.exe`.
-    Downloaded {
-        exe: PathBuf,
-        dir: PathBuf,
-    },
+    /// The download and its lease stay together until the install ends.
+    Downloaded(Staging),
     /// The download or the install ended; `Err` carries why, for the user.
     Finished(Result<(), String>),
 }
@@ -172,7 +168,7 @@ impl Updater {
     }
 
     /// Take in one report. `Downloaded` is handled by [`Updater::poll`], which installs.
-    pub fn apply(&mut self, ev: Event) -> Option<Outcome> {
+    fn apply(&mut self, ev: Event) -> Option<Outcome> {
         match ev {
             Event::Found(m) => {
                 self.offer(m);
@@ -184,11 +180,7 @@ impl Updater {
                 }
                 None
             }
-            Event::Downloaded { dir, .. } => {
-                // Only `poll` starts an install; here the files are not wanted.
-                let _ = std::fs::remove_dir_all(dir);
-                None
-            }
+            Event::Downloaded(_) => None,
             Event::Finished(Ok(())) => {
                 let version = match &self.state {
                     State::Installing(v) => v.clone(),
@@ -217,7 +209,7 @@ impl Updater {
         let (tx, ctx, cancel) = (self.tx.clone(), ctx.clone(), self.cancel.clone());
         let spawned = std::thread::Builder::new().name("update-download".into()).spawn(move || {
             let ev = match download(&m, &cancel, &tx, &ctx) {
-                Ok((exe, dir)) => Event::Downloaded { exe, dir },
+                Ok(stage) => Event::Downloaded(stage),
                 Err(e) => Event::Finished(Err(e)),
             };
             let _ = tx.send(ev);
@@ -234,12 +226,9 @@ impl Updater {
         let mut out = None;
         while let Ok(ev) = self.rx.try_recv() {
             let o = match ev {
-                Event::Downloaded { dir, .. } if busy => {
-                    let _ = std::fs::remove_dir_all(&dir);
-                    Some(self.fail(WAIT_FOR_TRANSFERS))
-                }
-                Event::Downloaded { exe, dir } if matches!(self.state, State::Downloading { .. }) => {
-                    self.install(ctx, exe, dir);
+                Event::Downloaded(_) if busy => Some(self.fail(WAIT_FOR_TRANSFERS)),
+                Event::Downloaded(stage) if matches!(self.state, State::Downloading { .. }) => {
+                    self.install(ctx, stage);
                     None
                 }
                 ev => self.apply(ev),
@@ -249,14 +238,14 @@ impl Updater {
         out
     }
 
-    /// Run the new exe's `admin install --plan` elevated on thread "update-install".
-    fn install(&mut self, ctx: &egui::Context, exe: PathBuf, dir: PathBuf) {
+    /// Run the installed exe's `admin update` elevated on thread "update-install".
+    fn install(&mut self, ctx: &egui::Context, stage: Staging) {
         let version = self.pending.as_ref().map(|m| m.version.clone()).unwrap_or_default();
         self.state = State::Installing(version);
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         let spawned = std::thread::Builder::new().name("update-install".into()).spawn(move || {
-            let res = install(&exe);
-            let _ = std::fs::remove_dir_all(&dir);
+            let res = install(&stage.release());
+            drop(stage);
             let _ = tx.send(Event::Finished(res));
             ctx.request_repaint();
         });
@@ -309,16 +298,11 @@ fn percent(done: u64, total: u64) -> u64 {
     (done.min(total) * 100).checked_div(total).unwrap_or(0)
 }
 
-/// Fetch `m` into `staging_root()/<version>`; returns the new `tailpipe.exe` and the folder.
+/// Fetch `m` into a staging folder owned by this request.
 /// Progress goes out as whole percents.
-fn download(
-    m: &Manifest,
-    cancel: &AtomicBool,
-    tx: &Sender<Event>,
-    ctx: &egui::Context,
-) -> Result<(PathBuf, PathBuf), String> {
+fn download(m: &Manifest, cancel: &AtomicBool, tx: &Sender<Event>, ctx: &egui::Context) -> Result<Staging, String> {
     let root = crate::update::staging_root().ok_or("업데이트를 받을 폴더(%LOCALAPPDATA%)를 찾지 못했습니다.")?;
-    let dir = root.join(&m.version);
+    let stage = Staging::new(&root).map_err(|e| format!("{e:#}"))?;
     let mut last = None;
     let mut progress = |done: u64, total: u64| {
         let p = percent(done, total);
@@ -328,8 +312,8 @@ fn download(
             ctx.request_repaint();
         }
     };
-    match crate::update::download(&Source::github(), m, &dir, cancel, &mut progress) {
-        Ok(exe) => Ok((exe, dir)),
+    match crate::update::download(&Source::github(), m, &stage.release(), cancel, &mut progress) {
+        Ok(_) => Ok(stage),
         Err(e) => {
             log::warn!("update download failed: {e:#}");
             Err(format!("{e:#}"))
@@ -337,18 +321,81 @@ fn download(
     }
 }
 
-/// Update the installed copy with `exe` (one UAC prompt), keeping its settings and shortcuts.
-fn install(exe: &Path) -> Result<(), String> {
-    let layout = crate::install::Layout::system();
-    let plan = super::setup::update_plan(&crate::config::program_data_path(), &layout.desktop_lnk)?;
-    let json = serde_json::to_string(&plan).map_err(|e| e.to_string())?;
-    let file = super::settings::write_temp("install", "json", json.as_bytes())?;
-    let args: Vec<OsString> = vec!["admin".into(), "install".into(), "--plan".into(), file.clone().into()];
-    let notes = super::settings::run_admin(exe, args, &file)?;
-    for n in notes {
-        log::info!("update: {n}");
+/// Elevate the installed copy (`admin update`). It independently verifies the downloaded
+/// release, copies it into a folder only administrators can change and runs the new
+/// `tailpipe.exe admin install-staged` from there, which does the install steps.
+fn install(stage: &Path) -> Result<(), String> {
+    let layout = crate::install::Layout::for_update().map_err(|e| format!("{e:#}"))?;
+    let exe = layout.exe();
+    let _program = crate::install::protected_program_dir(&layout.program_dir, false).map_err(|e| format!("{e:#}"))?;
+    // The installed updater checks and pins the image again when it starts elevated. Avoid
+    // holding a no-delete handle on `exe` while the installer replaces it.
+    drop(crate::acl::hold_program_path(&exe, false).map_err(|e| format!("{e:#}"))?);
+    let args = ["admin".into(), "update".into(), "--staging".into(), stage.as_os_str().into()];
+    match crate::elevate::run_as_admin(&exe, &args) {
+        Ok(0) => Ok(()),
+        Ok(code) => Err(format!("관리자 설치가 중단되었습니다 (종료 코드 {code}).")),
+        Err(e) if e.to_string().contains("UAC was declined") => {
+            Err("관리자 권한 확인을 취소해서 진행하지 않았습니다.".into())
+        }
+        Err(e) => Err(format!("{e:#}")),
+    }
+}
+
+pub(super) fn schedule_restart() -> anyhow::Result<()> {
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let exe = crate::install::Layout::for_update()?.exe();
+    // SAFETY: GetCurrentProcess returns a pseudo-handle for this process.
+    let created = creation_time(unsafe { GetCurrentProcess() })?;
+    std::process::Command::new(exe)
+        .args(["restart-after", &std::process::id().to_string(), &created.to_string()])
+        .spawn()?;
+    Ok(())
+}
+
+/// The background restart helper waits before starting the replacement GUI.
+pub fn restart_after(pid: u32, created: u64) -> anyhow::Result<()> {
+    wait_for_previous_gui(pid, created)?;
+    std::process::Command::new(crate::install::Layout::for_update()?.exe()).spawn()?;
+    Ok(())
+}
+
+fn wait_for_previous_gui(pid: u32, created: u64) -> anyhow::Result<()> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::{ERROR_INVALID_PARAMETER, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{
+        INFINITE, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    };
+    anyhow::ensure!(pid != 0 && pid != std::process::id(), "invalid previous Tailpipe process");
+    // SAFETY: A successful call returns an owned process handle.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, 0, pid) };
+    if process.is_null() {
+        let error = std::io::Error::last_os_error();
+        // The GUI exited before the helper was scheduled.
+        if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
+            return Ok(());
+        }
+        return Err(error.into());
+    }
+    // SAFETY: `process` came from a successful OpenProcess and is owned by this process.
+    let _process = unsafe { OwnedHandle::from_raw_handle(process) };
+    // If Windows already reused the PID, the original process has exited.
+    if creation_time(process)? == created && unsafe { WaitForSingleObject(process, INFINITE) } != WAIT_OBJECT_0 {
+        return Err(std::io::Error::last_os_error().into());
     }
     Ok(())
+}
+
+fn creation_time(process: windows_sys::Win32::Foundation::HANDLE) -> std::io::Result<u64> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::GetProcessTimes;
+    let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+    // SAFETY: `process` is open with query rights and each output points to a writable FILETIME.
+    if unsafe { GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
 }
 
 #[cfg(test)]

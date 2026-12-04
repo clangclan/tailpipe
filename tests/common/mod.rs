@@ -110,3 +110,63 @@ pub fn ckpt_of(dst: &Path, rel: &str, src: &Path) -> PathBuf {
     let md = std::fs::metadata(src).unwrap();
     tailpipe::pathutil::ckpt_path(dst, rel, md.len(), tailpipe::fsio::mtime_ns(&md))
 }
+
+/// Denies the current user listing a folder until dropped.
+pub struct Locked {
+    dir: PathBuf,
+    #[cfg(windows)]
+    user: String,
+    #[cfg(unix)]
+    permissions: std::fs::Permissions,
+}
+
+impl Locked {
+    #[cfg(windows)]
+    pub fn new(dir: &Path) -> Locked {
+        let user = match (std::env::var("USERDOMAIN"), std::env::var("USERNAME")) {
+            (Ok(d), Ok(u)) => format!("{d}\\{u}"),
+            (_, u) => u.expect("USERNAME"),
+        };
+        let l = Locked { dir: dir.to_path_buf(), user };
+        let ok = std::process::Command::new("icacls")
+            .arg(&l.dir)
+            .args(["/deny", &format!("{}:(RX)", l.user)])
+            .output()
+            .expect("run icacls")
+            .status
+            .success();
+        assert!(ok, "icacls /deny failed");
+        assert!(std::fs::read_dir(&l.dir).is_err(), "the folder should not be listable now");
+        l
+    }
+    #[cfg(unix)]
+    pub fn new(dir: &Path) -> Locked {
+        use std::os::unix::fs::PermissionsExt;
+        let permissions = std::fs::metadata(dir).unwrap().permissions();
+        let lock = Locked { dir: dir.to_owned(), permissions };
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(std::fs::read_dir(dir).is_err());
+        lock
+    }
+}
+
+impl Drop for Locked {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        let _ = std::process::Command::new("icacls").arg(&self.dir).args(["/remove:d", &self.user]).output();
+        #[cfg(unix)]
+        std::fs::set_permissions(&self.dir, self.permissions.clone()).unwrap();
+    }
+}
+
+pub fn permissions_can_deny_listing() -> bool {
+    #[cfg(unix)]
+    {
+        // SAFETY: geteuid takes no arguments and has no preconditions.
+        (unsafe { libc::geteuid() }) != 0
+    }
+    #[cfg(windows)]
+    {
+        true
+    }
+}

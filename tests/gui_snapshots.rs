@@ -16,8 +16,8 @@ use tailpipe::gui::devices_panel::{Peer, Update};
 use tailpipe::gui::queue::{ConflictAsk, Direction, JobSpec, JobState, JobView};
 use tailpipe::gui::settings::{Mode, SvcState};
 use tailpipe::gui::setup::{Prefill, Startup};
-use tailpipe::gui::source::{Dir, Entry, Source};
-use tailpipe::gui::tree::{NodeIcon, PathStyle, RootSpec};
+use tailpipe::gui::source::{Dir, DirSize, Entry, Listed, SizeEvent, SizeFeed, Source};
+use tailpipe::gui::tree::{NodeIcon, PathStyle, RootSpec, Shown};
 use tailpipe::install::{Installed, Share};
 use tailpipe::session::Summary;
 
@@ -35,6 +35,55 @@ fn dir(entries: Vec<Entry>) -> anyhow::Result<Dir> {
     let total = entries.len() as u64;
     Ok(Dir { entries, total })
 }
+
+/// Folder sizes known at once, so the pictures never catch a walk half way.
+struct Sizes(std::collections::VecDeque<(String, DirSize)>);
+
+impl SizeFeed for Sizes {
+    fn next(&mut self) -> SizeEvent {
+        match self.0.pop_front() {
+            Some((name, size)) => SizeEvent::Size(name, size),
+            None => SizeEvent::End,
+        }
+    }
+}
+
+/// `listing` with the sizes of its folders from `table` (`(path, bytes, files)`; others are empty).
+fn sized(listing: anyhow::Result<Dir>, path: &str, sep: &str, table: &[(&str, u64, u64)]) -> anyhow::Result<Listed> {
+    let dir = listing?;
+    let sizes: std::collections::VecDeque<(String, DirSize)> = dir
+        .entries
+        .iter()
+        .filter(|e| e.is_dir)
+        .map(|e| {
+            let full = if path.is_empty() { e.name.clone() } else { format!("{path}{sep}{}", e.name) };
+            let (bytes, files) = table.iter().find(|t| t.0 == full).map_or((0, 0), |t| (t.1, t.2));
+            (e.name.clone(), DirSize { bytes, files, done: true, partial: false })
+        })
+        .collect();
+    let sizes = (!sizes.is_empty()).then(|| Box::new(Sizes(sizes)) as Box<dyn SizeFeed>);
+    Ok(Listed { dir, sizes })
+}
+
+/// This PC's folder sizes.
+const DISK_SIZES: &[(&str, u64, u64)] = &[
+    (r"C:\Users\me\Desktop\backup", 30_229_014_745, 1_302),
+    (r"C:\Users\me\Desktop\backup\2025", 18_403_221_504, 1_284),
+    (r"C:\Users\me\Desktop\backup\2026", 11_825_745_031, 17),
+    (r"C:\Users\me\Desktop\backup\2026\사진", 12_127_367, 3),
+    (r"C:\Users\me\Desktop\backup\2026\영상", 8_589_934_592, 12),
+];
+
+/// The peer's folder sizes.
+const SHARE_SIZES: &[(&str, u64, u64)] = &[
+    ("backup", 48_131_672_146, 1_509),
+    ("backup/2025", 18_403_221_504, 1_284),
+    ("backup/2026", 29_728_402_432, 224),
+    ("backup/2026/사진", 734_003_200, 212),
+    ("backup/2026/사진/images", 734_003_200, 212),
+    ("backup/2026/영상 편집본", 25_769_803_776, 9),
+    ("공유 문서", 220_381_004, 57),
+];
 
 /// This PC.
 struct FakeDisk;
@@ -56,6 +105,9 @@ impl Source for FakeDisk {
     }
     fn label(&self) -> String {
         "내 PC".into()
+    }
+    fn list_sized(&self, path: &str) -> anyhow::Result<Listed> {
+        sized(self.list(path), path, "\\", DISK_SIZES)
     }
 }
 
@@ -80,6 +132,9 @@ impl Source for FakeShare {
     }
     fn label(&self) -> String {
         "HOME-NAS".into()
+    }
+    fn list_sized(&self, path: &str) -> anyhow::Result<Listed> {
+        sized(self.list(path), path, "/", SHARE_SIZES)
     }
 }
 
@@ -110,15 +165,20 @@ fn device(name: &str, ip: &str, os: &str, online: bool, is_self: bool) -> Device
     }
 }
 
-fn app(ctx: &egui::Context) -> App {
+fn app(ctx: &egui::Context, edit: impl FnOnce(&mut Config)) -> App {
+    app_with_share(ctx, edit, Arc::new(FakeShare))
+}
+
+fn app_with_share(ctx: &egui::Context, edit: impl FnOnce(&mut Config), share: Arc<dyn Source>) -> App {
     let mut cfg = Config { psk: "3f9a".repeat(16), ..Default::default() };
     cfg.server.root = r"D:\NAS".into();
+    edit(&mut cfg);
     let parts = Parts {
         cfg,
         config_path: PathBuf::from(r"C:\ProgramData\Tailpipe\tailpipe.toml"),
         local: Arc::new(FakeDisk),
         roots: roots(),
-        remote: Arc::new(|_: &Peer, _: &Config| Arc::new(FakeShare) as Arc<dyn Source>),
+        remote: Arc::new(move |_: &Peer, _: &Config| share.clone()),
         fetch_devices: false,
         mode: Mode::Installed,
         service: || SvcState::Running,
@@ -138,9 +198,17 @@ fn app(ctx: &egui::Context) -> App {
 }
 
 fn harness(theme: egui::Theme, setup: impl FnOnce(&mut App)) -> Harness<'static, App> {
+    harness_with(theme, |_| {}, setup)
+}
+
+fn harness_with(
+    theme: egui::Theme,
+    edit: impl FnOnce(&mut Config),
+    setup: impl FnOnce(&mut App),
+) -> Harness<'static, App> {
     // The pictures were drawn in KST; draw times the same on any PC.
     tailpipe::gui::fmt::set_time_zone(Some(9 * 3600));
-    let mut h = Harness::builder().with_size(SIZE).with_theme(theme).wgpu().build_eframe(|cc| app(&cc.egui_ctx));
+    let mut h = Harness::builder().with_size(SIZE).with_theme(theme).wgpu().build_eframe(|cc| app(&cc.egui_ctx, edit));
     setup(h.state_mut());
     h.state_mut().settle();
     h.run();
@@ -196,6 +264,105 @@ fn snap_explorer() {
         a.table().unwrap().click(3, Default::default());
     });
     h.snapshot("explorer");
+}
+
+/// Sends its sizes, then keeps walking without news: a walk caught half way.
+struct Hanging(std::collections::VecDeque<(String, DirSize)>);
+
+impl SizeFeed for Hanging {
+    fn next(&mut self) -> SizeEvent {
+        match self.0.pop_front() {
+            Some((name, size)) => SizeEvent::Size(name, size),
+            None => {
+                std::thread::sleep(Duration::from_millis(20));
+                SizeEvent::Waiting
+            }
+        }
+    }
+}
+
+/// The peer's share while its folders are still being walked: some totals final, some growing,
+/// one a lower bound (a folder could not be read), one not started.
+struct WalkingShare;
+
+impl Source for WalkingShare {
+    fn list(&self, path: &str) -> anyhow::Result<Dir> {
+        FakeShare.list(path)
+    }
+    fn label(&self) -> String {
+        "HOME-NAS".into()
+    }
+    fn list_sized(&self, path: &str) -> anyhow::Result<Listed> {
+        let dir = self.list(path)?;
+        let size = |bytes, files, done, partial| DirSize { bytes, files, done, partial };
+        let sizes = match path {
+            "" => vec![
+                ("backup", size(48_131_672_146, 1_509, true, false)),
+                ("공유 문서", size(220_381_004, 57, true, true)),
+                ("영상", size(1_256_277_934, 40, false, false)),
+            ],
+            // 2025 has not started.
+            "backup" => vec![("2026", size(29_728_402_432, 224, true, false))],
+            "backup/2026" => vec![
+                ("사진", size(734_003_200, 212, true, false)),
+                ("영상 편집본", size(1_256_277_934, 3, false, false)),
+            ],
+            _ => vec![],
+        };
+        let sizes = sizes.into_iter().map(|(n, s)| (n.to_string(), s)).collect();
+        Ok(Listed { dir, sizes: Some(Box::new(Hanging(sizes))) })
+    }
+}
+
+/// Poll `a` (as frames do) until `done`, for up to 10 s.
+fn wait_for(a: &mut App, what: &str, done: impl Fn(&mut App) -> bool) {
+    let t = std::time::Instant::now();
+    while !done(a) {
+        assert!(t.elapsed() < Duration::from_secs(10), "waited too long for {what}");
+        a.poll();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// True once the peer folder `path` shows a size.
+fn sized_on_screen(a: &mut App, path: &str) -> bool {
+    let t = a.remote_tree().unwrap();
+    t.find(path).is_some_and(|id| matches!(t.shown_size(id), Some(Shown::Dir(_))))
+}
+
+/// Folder sizes while the walks go on: a growing total is its number with a spinner, a folder
+/// not started a spinner alone, a lower bound `≥`; the root has a figure for every folder.
+fn sizes_in_progress(theme: egui::Theme, size: [f32; 2]) -> Harness<'static, App> {
+    tailpipe::gui::fmt::set_time_zone(Some(9 * 3600));
+    let mut h = Harness::builder()
+        .with_size(size)
+        .with_theme(theme)
+        .wgpu()
+        .build_eframe(|cc| app_with_share(&cc.egui_ctx, |_| {}, Arc::new(WalkingShare)));
+    let a = h.state_mut();
+    a.open_local(r"C:\Users\me\Desktop");
+    a.select_device("HOME-NAS");
+    wait_for(a, "the share", |a| sized_on_screen(a, "영상"));
+    a.open_remote_nowait("backup");
+    wait_for(a, "backup", |a| sized_on_screen(a, "backup/2026"));
+    a.open_remote_nowait("backup/2026");
+    wait_for(a, "backup/2026", |a| sized_on_screen(a, "backup/2026/영상 편집본"));
+    let t = a.remote_tree().unwrap();
+    let pick = t.find("backup/2026").unwrap();
+    t.select(pick, Default::default());
+    // A spinner keeps asking for frames, so `run` would never settle.
+    h.run_steps(4);
+    h
+}
+
+#[test]
+fn snap_sizes_in_progress() {
+    sizes_in_progress(egui::Theme::Light, SIZE).snapshot("sizes_in_progress");
+}
+
+#[test]
+fn snap_dark_sizes_in_progress_narrow() {
+    sizes_in_progress(egui::Theme::Dark, [860.0, 640.0]).snapshot("dark_sizes_in_progress_narrow");
 }
 
 fn spec(dir: Direction, local: &str, remote: &str) -> JobSpec {
@@ -320,13 +487,126 @@ fn snap_update_button() {
     h.snapshot("update_button");
 }
 
+/// Manual mode: 자동 조정 off, so the 전송 고급 fields show.
 #[test]
 fn snap_settings_panel() {
+    let mut h = harness_with(
+        egui::Theme::Light,
+        |c| c.transfer.auto = false,
+        |a| {
+            side_by_side(a);
+            a.open_settings(true);
+        },
+    );
+    h.snapshot("settings_panel");
+}
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("tailpipe-snap-{tag}-{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+/// 자동 조정 on: the manual fields are hidden; HOME-NAS was measured 3 hours ago, 거실-PC never.
+#[test]
+fn snap_settings_auto() {
+    use tailpipe::bench::{DirResult, NetProfile, RunResult};
+    use tailpipe::tune::{CpuProfile, Profile, Store};
+    let dir = temp_dir("auto");
+    let store = dir.join("tuning.json");
+    let run = |mbps: f64, rtt_ms: f64| RunResult { bytes_per_sec: mbps * 1024.0 * 1024.0, rtt_ms, retrans_pct: None };
+    let profile = Profile {
+        measured_at: chrono::Utc::now().timestamp() - 3 * 3600 - 120,
+        version: "0.4.0".into(),
+        net: NetProfile {
+            up: DirResult { one: run(6.0, 31.0), four: run(9.0, 31.0) },
+            down: DirResult { one: run(7.0, 32.0), four: run(10.0, 32.0) },
+        },
+        cpu: CpuProfile { cores: 24, zstd_mbps: vec![(1, 500.0), (3, 250.0), (6, 90.0), (9, 50.0)] },
+    };
+    Store::open(&store).put("100.64.0.2", &profile).unwrap();
     let mut h = harness(egui::Theme::Light, |a| {
         side_by_side(a);
+        a.devices_mut().apply(Update::Probe { id: "거실-PC".into(), ok: true });
+        a.set_tuning_store(Some(store.clone()));
         a.open_settings(true);
     });
-    h.snapshot("settings_panel");
+    h.snapshot("settings_auto");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The 전송 현황 window's content, as its own OS window shows it.
+struct StatusPreview {
+    hist: tailpipe::gui::history::History,
+    rows: Vec<tailpipe::gui::status_window::JobRow>,
+}
+
+impl eframe::App for StatusPreview {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let pal = tailpipe::gui::theme::current(ui.ctx());
+        egui::CentralPanel::no_frame()
+            .show(ui, |ui| tailpipe::gui::status_window::show(ui, &pal, &self.hist, &self.rows, Some(2.0)));
+    }
+}
+
+#[test]
+fn snap_status_window() {
+    use tailpipe::gui::history::{History, Sample};
+    use tailpipe::gui::status_window::{self, JobRow};
+    const MIB: f64 = 1024.0 * 1024.0;
+    let mut hist = History::new();
+    // Four minutes of a Wi-Fi push: ramp up, a dip, then steady near 9.6 MB/s.
+    for i in 0..240 {
+        let t = i as f64;
+        let base = if i < 20 {
+            9.6 * t / 20.0
+        } else if (120..140).contains(&i) {
+            5.5
+        } else {
+            9.6
+        };
+        let wobble = ((t * 0.7).sin() * 0.4 + (t * 0.13).cos() * 0.3) * (base / 9.6);
+        let net = (base + wobble).max(0.0) * MIB;
+        hist.push(Sample {
+            net_bps: net,
+            data_bps: net * 0.97,
+            raw_bps: net,
+            payload_bps: net * 0.97,
+            tcp_retrans_bps: net * 0.002,
+            tcp_out_bps: net,
+            rtt_ms: 31.0,
+        });
+    }
+    let rows = vec![JobRow {
+        dir: Direction::Push,
+        what: "2026".into(),
+        dest: "HOME-NAS /backup".into(),
+        net_bps: 9.8 * MIB,
+        data_bps: 9.5 * MIB,
+        rtt_ms: 31.0,
+        retrans_pct: Some(0.2),
+        streams: 4,
+        slab: 4 << 20,
+        zstd: 3,
+    }];
+    let mut h =
+        Harness::builder().with_size(status_window::SIZE).with_theme(egui::Theme::Light).wgpu().build_eframe(|cc| {
+            tailpipe::gui::theme::install(&cc.egui_ctx);
+            StatusPreview { hist, rows }
+        });
+    h.run();
+    h.snapshot("status_window");
+}
+
+/// The top bar's chart button opens and closes the 전송 현황 window.
+#[test]
+fn chart_button_toggles_the_status_window() {
+    use egui_kittest::kittest::Queryable;
+    let mut h = harness(egui::Theme::Light, |_| {});
+    assert!(!h.state().status_shown());
+    h.get_by_label(egui_phosphor::regular::CHART_LINE).click();
+    h.run();
+    assert!(h.state().status_shown());
 }
 
 const SETUP_SIZE: [f32; 2] = [720.0, 720.0];

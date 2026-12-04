@@ -46,6 +46,7 @@ pub fn run_as_admin(exe: &Path, args: &[OsString]) -> Result<u32> {
     let verb = wide(OsStr::new("runas"));
     let file = wide(exe.as_os_str());
     let params = wide(OsStr::new(&quote_args(args)));
+    let directory = exe.parent().filter(|p| p.is_absolute()).map(|p| wide(p.as_os_str()));
     // SAFETY: every pointer in `info` points at a NUL-terminated buffer that outlives the call;
     // the process handle returned through SEE_MASK_NOCLOSEPROCESS is closed below.
     unsafe {
@@ -55,6 +56,7 @@ pub fn run_as_admin(exe: &Path, args: &[OsString]) -> Result<u32> {
         info.lpVerb = verb.as_ptr();
         info.lpFile = file.as_ptr();
         info.lpParameters = params.as_ptr();
+        info.lpDirectory = directory.as_ref().map_or(std::ptr::null(), |p| p.as_ptr());
         info.nShow = SW_HIDE;
         if ShellExecuteExW(&mut info) == 0 {
             let e = std::io::Error::last_os_error();

@@ -22,9 +22,32 @@ pub struct Dir {
     pub total: u64,
 }
 
+pub use crate::dirsize::{DirSize, SizeEvent};
+
+/// The sizes of a listing's folders, computed after the listing was delivered. `next` may
+/// block for a while (a walk slice, a network read); stop calling it to give up.
+pub trait SizeFeed: Send {
+    fn next(&mut self) -> SizeEvent;
+    /// True when `next` mostly waits on the network rather than walking a disk: such a feed
+    /// gets a thread of its own instead of taking turns with the disk walks.
+    fn waits_on_network(&self) -> bool {
+        false
+    }
+}
+
+/// A listing and, when the source can tell, the sizes of its folders to follow.
+pub struct Listed {
+    pub dir: Dir,
+    pub sizes: Option<Box<dyn SizeFeed>>,
+}
+
 pub trait Source: Send + Sync {
     fn list(&self, path: &str) -> Result<Dir>;
     fn label(&self) -> String;
+    /// [`Source::list`] plus the folder sizes; sources that cannot tell send none.
+    fn list_sized(&self, path: &str) -> Result<Listed> {
+        Ok(Listed { dir: self.list(path)?, sizes: None })
+    }
 }
 
 /// This PC. Paths are absolute Windows paths.
@@ -134,6 +157,27 @@ pub fn local_roots() -> Vec<(String, PathBuf, RootKind)> {
     out
 }
 
+/// True for a folder on another PC: a UNC path or a mapped network drive. Their folders are
+/// not walked for sizes (a whole NAS over SMB).
+pub fn on_network(path: &str) -> bool {
+    const REMOTE: u32 = 4;
+    let p = match path.strip_prefix(r"\\?\") {
+        Some(rest) if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case("UNC\\") => return true,
+        Some(rest) => rest,
+        None => path,
+    };
+    if p.starts_with(r"\\") || p.starts_with("//") {
+        return true;
+    }
+    let b = p.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        let root = wide(&format!("{}:\\", b[0] as char));
+        // SAFETY: `root` is NUL-terminated.
+        return unsafe { windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(root.as_ptr()) } == REMOTE;
+    }
+    false
+}
+
 impl Source for LocalSource {
     fn list(&self, path: &str) -> Result<Dir> {
         if path.is_empty() {
@@ -149,6 +193,57 @@ impl Source for LocalSource {
     fn label(&self) -> String {
         "내 PC".into()
     }
+    fn list_sized(&self, path: &str) -> Result<Listed> {
+        let dir = self.list(path)?;
+        if on_network(path) {
+            // Files keep their own sizes; their folders are not walked.
+            return Ok(Listed { dir, sizes: None });
+        }
+        let folders: std::collections::VecDeque<String> =
+            dir.entries.iter().filter(|e| e.is_dir).map(|e| e.name.clone()).collect();
+        let sizes = (!folders.is_empty())
+            .then(|| Box::new(LocalSizes { base: PathBuf::from(path), folders, current: None }) as Box<dyn SizeFeed>);
+        Ok(Listed { dir, sizes })
+    }
+}
+
+/// How long one [`LocalSizes::next`] walks before it reports.
+const WALK_SLICE: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Walks the listed folders of `base` one after another.
+struct LocalSizes {
+    base: PathBuf,
+    folders: std::collections::VecDeque<String>,
+    current: Option<(String, crate::dirsize::Walker)>,
+}
+
+impl SizeFeed for LocalSizes {
+    fn next(&mut self) -> SizeEvent {
+        if self.current.is_none() {
+            let Some(name) = self.folders.pop_front() else { return SizeEvent::End };
+            let walker = crate::dirsize::Walker::new(&self.base.join(&name));
+            self.current = Some((name, walker));
+        }
+        let (name, walker) = self.current.as_mut().expect("set above");
+        let s = walker.step(WALK_SLICE);
+        let ev = SizeEvent::Size(name.clone(), s);
+        if s.done {
+            self.current = None;
+        }
+        ev
+    }
+}
+
+/// A peer's folder sizes, read from the listing's connection.
+struct RemoteSizes(crate::client::SizeStream);
+
+impl SizeFeed for RemoteSizes {
+    fn next(&mut self) -> SizeEvent {
+        self.0.next_event()
+    }
+    fn waits_on_network(&self) -> bool {
+        true
+    }
 }
 
 /// A peer's shared folder. Paths are POSIX style below the share root (`""`).
@@ -160,17 +255,24 @@ pub struct RemoteSource {
 
 impl Source for RemoteSource {
     fn list(&self, path: &str) -> Result<Dir> {
-        let l = crate::client::list(&self.cfg, &self.host, path)?;
-        let entries = l
-            .entries
-            .into_iter()
-            .map(|e| Entry { name: e.name, is_dir: e.is_dir, size: e.size, mtime_ns: e.mtime_ns })
-            .collect();
-        Ok(Dir { entries, total: l.total })
+        Ok(remote_dir(crate::client::list(&self.cfg, &self.host, path)?))
     }
     fn label(&self) -> String {
         self.label.clone()
     }
+    fn list_sized(&self, path: &str) -> Result<Listed> {
+        let (l, stream) = crate::client::list_sized(&self.cfg, &self.host, path)?;
+        Ok(Listed { dir: remote_dir(l), sizes: Some(Box::new(RemoteSizes(stream))) })
+    }
+}
+
+fn remote_dir(l: crate::client::Listing) -> Dir {
+    let entries = l
+        .entries
+        .into_iter()
+        .map(|e| Entry { name: e.name, is_dir: e.is_dir, size: e.size, mtime_ns: e.mtime_ns })
+        .collect();
+    Dir { entries, total: l.total }
 }
 
 #[cfg(test)]
@@ -191,6 +293,61 @@ mod tests {
         assert_eq!(got.total, 2);
         assert!(LocalSource.list(d.join("없음").to_str().unwrap()).is_err());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Every event of a feed, up to its end.
+    fn drain(feed: &mut dyn SizeFeed) -> Vec<SizeEvent> {
+        let mut out = Vec::new();
+        loop {
+            let ev = feed.next();
+            if ev == SizeEvent::End {
+                return out;
+            }
+            out.push(ev);
+            assert!(out.len() < 10_000, "the feed never ends");
+        }
+    }
+
+    #[test]
+    fn local_source_sizes_each_listed_folder_in_order() {
+        let d = std::env::temp_dir().join(format!("tailpipe-src-sized-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("b/깊은/아래")).unwrap();
+        std::fs::create_dir_all(d.join("a 빈 폴더")).unwrap();
+        std::fs::write(d.join("b/one.bin"), vec![0u8; 1000]).unwrap();
+        std::fs::write(d.join("b/깊은/아래/two.bin"), vec![0u8; 24]).unwrap();
+        std::fs::write(d.join("top.txt"), b"hello").unwrap();
+        let listed = LocalSource.list_sized(d.to_str().unwrap()).unwrap();
+        assert_eq!(listed.dir, LocalSource.list(d.to_str().unwrap()).unwrap(), "the same listing");
+        let events = drain(listed.sizes.expect("a local listing with folders has sizes").as_mut());
+        // The last event of each folder is its finished total; folders come in listing order.
+        let finished: Vec<&SizeEvent> =
+            events.iter().filter(|e| matches!(e, SizeEvent::Size(_, s) if s.done)).collect();
+        assert_eq!(
+            finished,
+            [
+                &SizeEvent::Size("a 빈 폴더".into(), DirSize { bytes: 0, files: 0, done: true, partial: false }),
+                &SizeEvent::Size("b".into(), DirSize { bytes: 1024, files: 2, done: true, partial: false }),
+            ]
+        );
+        assert!(!events.contains(&SizeEvent::Waiting));
+        std::fs::remove_dir_all(d.join("a 빈 폴더")).unwrap();
+        std::fs::remove_dir_all(d.join("b")).unwrap();
+        let no_folders = LocalSource.list_sized(d.to_str().unwrap()).unwrap();
+        assert!(no_folders.sizes.is_none(), "nothing to walk");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn network_folders_are_told_apart_from_local_ones() {
+        assert!(on_network(r"\\nas\share\backup"));
+        assert!(on_network(r"\\?\UNC\nas\share"));
+        assert!(on_network("//nas/share"));
+        assert!(!on_network(r"C:\Users"));
+        assert!(!on_network(r"\\?\C:\Users"));
+        assert!(!on_network(""));
+        let c = std::env::temp_dir();
+        assert!(!on_network(c.to_str().unwrap()), "the temp folder is on a local disk");
     }
 
     #[test]
