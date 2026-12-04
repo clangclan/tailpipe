@@ -297,14 +297,14 @@ mod tests {
     }
 
     /// Denies the current user listing a folder until dropped.
+    #[cfg(windows)]
     struct Locked {
         dir: PathBuf,
-        #[cfg(windows)]
         user: String,
     }
 
+    #[cfg(windows)]
     impl Locked {
-        #[cfg(windows)]
         fn new(dir: &Path) -> Locked {
             let user = match (std::env::var("USERDOMAIN"), std::env::var("USERNAME")) {
                 (Ok(d), Ok(u)) => format!("{d}\\{u}"),
@@ -324,9 +324,9 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     impl Drop for Locked {
         fn drop(&mut self) {
-            #[cfg(windows)]
             let _ = std::process::Command::new("icacls").arg(&self.dir).args(["/remove:d", &self.user]).output();
         }
     }
