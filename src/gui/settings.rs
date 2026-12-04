@@ -9,11 +9,16 @@ use eframe::egui::{self, Align, Id, Layout, Margin, Response, RichText, Stroke, 
 use egui_phosphor::regular as icon;
 
 use super::app::App;
+use super::devices_panel::Choice;
+use super::fmt;
+use super::measure::RowState;
 use super::paint;
 use super::setup::{BAD_KEY, NO_FOLDER, psk_valid};
 use super::theme::Palette;
+use crate::bench::DirResult;
 use crate::config::Config;
 use crate::install::{AdminResult, result_path};
+use crate::tune::Profile;
 
 /// State of the Windows service that shares this PC's folder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -207,6 +212,8 @@ impl Mode {
 pub struct SettingsForm {
     pub psk: String,
     pub share: ShareForm,
+    /// 자동 조정 (`transfer.auto`): measured parameters instead of the manual fields.
+    pub auto: bool,
     pub streams: u8,
     pub zstd: u8,
     pub slab_mib: u32,
@@ -223,6 +230,7 @@ impl SettingsForm {
                 allow_push: cfg.server.allow_push,
                 allow_pull: cfg.server.allow_pull,
             },
+            auto: cfg.transfer.auto,
             streams: cfg.transfer.data_streams,
             zstd: cfg.transfer.zstd_level,
             slab_mib: cfg.transfer.slab_size_mib,
@@ -236,6 +244,7 @@ impl SettingsForm {
         c.server.root = self.share.root.trim().to_string();
         c.server.allow_push = self.share.allow_push;
         c.server.allow_pull = self.share.allow_pull;
+        c.transfer.auto = self.auto;
         c.transfer.data_streams = self.streams;
         c.transfer.zstd_level = self.zstd;
         c.transfer.slab_size_mib = self.slab_mib;
@@ -262,12 +271,24 @@ enum Confirm {
 }
 
 /// What the panel asks the window to do.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Act {
     Close,
     Apply,
     OpenLog,
     Remove,
+    /// Measure the device with this host.
+    Measure(String),
+}
+
+/// A device in the 자동 조정 list.
+pub struct AutoRow {
+    /// The host transfers use (the store's key).
+    pub host: String,
+    /// The name as the device picker shows it.
+    pub label: String,
+    pub last: Option<Profile>,
+    pub state: RowState,
 }
 
 /// Facts the panel shows but does not change.
@@ -275,6 +296,44 @@ struct Info {
     mode: Mode,
     config: PathBuf,
     log: PathBuf,
+    devices: Vec<AutoRow>,
+    /// A transfer is waiting or running: no measuring.
+    queue_busy: bool,
+    /// Some device is being measured.
+    measuring: bool,
+    /// Unix seconds, for "n시간 전".
+    now: i64,
+}
+
+/// `방금`, `12분 전`, `3시간 전`, `2일 전`.
+pub fn age(secs: i64) -> String {
+    let s = secs.max(0);
+    if s < 60 {
+        "방금".into()
+    } else if s < 3600 {
+        format!("{}분 전", s / 60)
+    } else if s < 48 * 3600 {
+        format!("{}시간 전", s / 3600)
+    } else {
+        format!("{}일 전", s / 86_400)
+    }
+}
+
+/// `올리기 9 MB/s · 내리기 10 MB/s · RTT 31 ms · 3시간 전`.
+pub fn measured_line(p: &Profile, now: i64) -> String {
+    let best = |d: &DirResult| d.one.bytes_per_sec.max(d.four.bytes_per_sec);
+    let rtt = [p.net.up.one, p.net.up.four, p.net.down.one, p.net.down.four]
+        .iter()
+        .map(|r| r.rtt_ms)
+        .filter(|r| *r > 0.0)
+        .fold(f64::INFINITY, f64::min);
+    let rtt = if rtt.is_finite() { format!("{rtt:.0} ms") } else { "—".into() };
+    format!(
+        "올리기 {} · 내리기 {} · RTT {rtt} · {}",
+        fmt::speed(best(&p.net.up)),
+        fmt::speed(best(&p.net.down)),
+        age(now - p.measured_at)
+    )
 }
 
 /// The settings panel's state while it is open (and while an apply runs).
@@ -345,8 +404,13 @@ impl SettingsPanel {
                         ui.add_space(14.0);
                         self.share_section(ui, pal, info, &mut act);
                         ui.add_space(14.0);
-                        self.advanced_section(ui, pal);
+                        self.auto_section(ui, pal, info, &mut act);
                         ui.add_space(14.0);
+                        // Automatic mode picks these itself.
+                        if !self.form.auto {
+                            self.advanced_section(ui, pal);
+                            ui.add_space(14.0);
+                        }
                         self.info_section(ui, pal, info, &mut act);
                     });
                 });
@@ -458,6 +522,91 @@ impl SettingsPanel {
         }
     }
 
+    fn auto_section(&mut self, ui: &mut Ui, pal: &Palette, info: &Info, act: &mut Option<Act>) {
+        egui::Sides::new().height(26.0).show(
+            ui,
+            |ui| paint::section(ui, pal, "자동 조정"),
+            |ui| paint::toggle(ui, pal, &mut self.form.auto, "자동 조정"),
+        );
+        paint::help(ui, pal, "측정한 결과로 블록 크기, 연결 수, 압축 수준을 정합니다.");
+        if !self.form.auto {
+            // Manual mode uses the fields below; measurements would not be used.
+            return;
+        }
+        if info.devices.is_empty() {
+            paint::help(ui, pal, "Tailpipe가 있는 기기가 목록에 나타나면 여기서 측정할 수 있습니다.");
+            return;
+        }
+        ui.add_space(4.0);
+        for row in &info.devices {
+            egui::Frame::new()
+                .fill(pal.panel)
+                .stroke(Stroke::new(1.0, pal.border))
+                .corner_radius(6)
+                .inner_margin(Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    self.device_row(ui, pal, info, row, act);
+                });
+            ui.add_space(4.0);
+        }
+    }
+
+    fn device_row(&self, ui: &mut Ui, pal: &Palette, info: &Info, row: &AutoRow, act: &mut Option<Act>) {
+        let running = matches!(row.state, RowState::Running(_));
+        egui::Sides::new().height(26.0).shrink_left().truncate().show(
+            ui,
+            |ui| {
+                let (r, _) = ui.allocate_exact_size(vec2(10.0, 18.0), egui::Sense::hover());
+                paint::dot(ui, r.center(), pal.ok, false);
+                ui.add(egui::Label::new(RichText::new(&row.label).size(13.5).strong().color(pal.text)).truncate());
+            },
+            |ui| {
+                let why = if info.queue_busy {
+                    Some("전송 중에는 측정할 수 없습니다")
+                } else if info.measuring && !running {
+                    Some("다른 기기를 측정하는 중입니다")
+                } else {
+                    None
+                };
+                let enabled = why.is_none() && !running;
+                let b = ui.add_enabled(enabled, egui::Button::new("측정").min_size(vec2(56.0, 26.0)));
+                let b = match why {
+                    Some(w) => b.on_disabled_hover_text(w),
+                    None => b.on_hover_text("CPU와 이 기기까지의 대역폭을 잽니다 (약 10초)"),
+                };
+                if b.clicked() {
+                    *act = Some(Act::Measure(row.host.clone()));
+                }
+            },
+        );
+        let line = |ui: &mut Ui, text: &str, color| {
+            ui.add(egui::Label::new(RichText::new(text).size(12.5).color(color)).wrap());
+        };
+        match &row.state {
+            RowState::Running(step) => {
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new().size(12.0).color(pal.muted));
+                    let text = if *step == 0 {
+                        "측정 중…".to_string()
+                    } else {
+                        format!("측정 중… ({}/{})", step.min(&super::measure::STEPS), super::measure::STEPS)
+                    };
+                    line(ui, &text, pal.muted);
+                });
+            }
+            state => {
+                match &row.last {
+                    Some(p) => line(ui, &measured_line(p, info.now), pal.muted),
+                    None => line(ui, "측정 안 함", pal.muted),
+                }
+                if let RowState::Failed(e) = state {
+                    line(ui, e, pal.danger);
+                }
+            }
+        }
+    }
+
     fn advanced_section(&mut self, ui: &mut Ui, pal: &Palette) {
         let caret = if self.advanced { icon::CARET_DOWN } else { icon::CARET_RIGHT };
         let title = RichText::new(format!("{caret}  전송 고급")).size(14.5).strong().color(pal.text);
@@ -561,6 +710,9 @@ impl App {
         if self.settings_open && !self.settings.as_ref().is_some_and(SettingsPanel::busy) {
             self.settings = Some(SettingsPanel::new(&self.cfg_now(), self.mode, (self.service)()));
         }
+        if self.settings_open {
+            self.reload_profiles();
+        }
     }
 
     /// Open the settings panel, with 전송 고급 unfolded or not (snapshots).
@@ -661,6 +813,10 @@ impl App {
             mode: self.mode,
             config: self.config_path.clone(),
             log: crate::config::log_path(&cfg, &self.config_path),
+            devices: self.auto_rows(),
+            queue_busy: self.transfers_busy(),
+            measuring: self.measurer.busy(),
+            now: chrono::Utc::now().timestamp(),
         };
         let probe = self.service;
         let Some(s) = self.settings.as_mut() else { return };
@@ -689,8 +845,60 @@ impl App {
                 }
             }
             Some(Act::Remove) => self.uninstall(ui.ctx()),
+            Some(Act::Measure(host)) => self.start_measure(host),
             None => {}
         }
+    }
+
+    /// The devices with Tailpipe, labelled as the device picker shows them, with what was
+    /// measured last and whether a measurement runs.
+    fn auto_rows(&self) -> Vec<AutoRow> {
+        self.devices
+            .devices
+            .iter()
+            .filter(|d| d.has_tailpipe == Some(true))
+            .filter_map(|d| self.devices.peer_for(&Choice::Device { id: d.dev.id.clone(), name: d.dev.name.clone() }))
+            .map(|p| AutoRow {
+                last: self.profiles.get(&p.host).cloned(),
+                state: self.measurer.state(&p.host),
+                host: p.host,
+                label: p.label,
+            })
+            .collect()
+    }
+
+    fn start_measure(&mut self, host: String) {
+        if self.transfers_busy() {
+            return;
+        }
+        let (cfg, store, wake) = (self.cfg_now(), self.tuning_store.clone(), self.wake.clone());
+        self.measurer.start(cfg, host, store, wake);
+    }
+
+    /// Re-read the stored measurements.
+    pub(super) fn reload_profiles(&mut self) {
+        self.profiles = match &self.tuning_store {
+            Some(p) => crate::tune::Store::open(p).all(),
+            None => Default::default(),
+        };
+    }
+
+    /// Take in a finished measurement.
+    pub(super) fn poll_measure(&mut self) {
+        if self.measurer.poll().is_some() {
+            self.reload_profiles();
+        }
+    }
+
+    /// Keep measurements in `path` (tests; the window uses `tune::Store::default_path`).
+    pub fn set_tuning_store(&mut self, path: Option<PathBuf>) {
+        self.tuning_store = path;
+        self.reload_profiles();
+    }
+
+    /// Show `e` as the last measurement failure of `host` (pictures).
+    pub fn preview_measure_error(&mut self, host: &str, e: &str) {
+        self.measurer.set_error(host, e.to_string());
     }
 
     /// Start the installed uninstaller and close the window, which runs from the folder it removes.

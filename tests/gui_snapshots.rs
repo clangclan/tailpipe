@@ -110,9 +110,10 @@ fn device(name: &str, ip: &str, os: &str, online: bool, is_self: bool) -> Device
     }
 }
 
-fn app(ctx: &egui::Context) -> App {
+fn app(ctx: &egui::Context, edit: impl FnOnce(&mut Config)) -> App {
     let mut cfg = Config { psk: "3f9a".repeat(16), ..Default::default() };
     cfg.server.root = r"D:\NAS".into();
+    edit(&mut cfg);
     let parts = Parts {
         cfg,
         config_path: PathBuf::from(r"C:\ProgramData\Tailpipe\tailpipe.toml"),
@@ -138,9 +139,17 @@ fn app(ctx: &egui::Context) -> App {
 }
 
 fn harness(theme: egui::Theme, setup: impl FnOnce(&mut App)) -> Harness<'static, App> {
+    harness_with(theme, |_| {}, setup)
+}
+
+fn harness_with(
+    theme: egui::Theme,
+    edit: impl FnOnce(&mut Config),
+    setup: impl FnOnce(&mut App),
+) -> Harness<'static, App> {
     // The pictures were drawn in KST; draw times the same on any PC.
     tailpipe::gui::fmt::set_time_zone(Some(9 * 3600));
-    let mut h = Harness::builder().with_size(SIZE).with_theme(theme).wgpu().build_eframe(|cc| app(&cc.egui_ctx));
+    let mut h = Harness::builder().with_size(SIZE).with_theme(theme).wgpu().build_eframe(|cc| app(&cc.egui_ctx, edit));
     setup(h.state_mut());
     h.state_mut().settle();
     h.run();
@@ -320,13 +329,126 @@ fn snap_update_button() {
     h.snapshot("update_button");
 }
 
+/// Manual mode: 자동 조정 off, so the 전송 고급 fields show.
 #[test]
 fn snap_settings_panel() {
+    let mut h = harness_with(
+        egui::Theme::Light,
+        |c| c.transfer.auto = false,
+        |a| {
+            side_by_side(a);
+            a.open_settings(true);
+        },
+    );
+    h.snapshot("settings_panel");
+}
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("tailpipe-snap-{tag}-{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+/// 자동 조정 on: the manual fields are hidden; HOME-NAS was measured 3 hours ago, 거실-PC never.
+#[test]
+fn snap_settings_auto() {
+    use tailpipe::bench::{DirResult, NetProfile, RunResult};
+    use tailpipe::tune::{CpuProfile, Profile, Store};
+    let dir = temp_dir("auto");
+    let store = dir.join("tuning.json");
+    let run = |mbps: f64, rtt_ms: f64| RunResult { bytes_per_sec: mbps * 1024.0 * 1024.0, rtt_ms, retrans_pct: None };
+    let profile = Profile {
+        measured_at: chrono::Utc::now().timestamp() - 3 * 3600 - 120,
+        version: "0.4.0".into(),
+        net: NetProfile {
+            up: DirResult { one: run(6.0, 31.0), four: run(9.0, 31.0) },
+            down: DirResult { one: run(7.0, 32.0), four: run(10.0, 32.0) },
+        },
+        cpu: CpuProfile { cores: 24, zstd_mbps: vec![(1, 500.0), (3, 250.0), (6, 90.0), (9, 50.0)] },
+    };
+    Store::open(&store).put("100.64.0.2", &profile).unwrap();
     let mut h = harness(egui::Theme::Light, |a| {
         side_by_side(a);
+        a.devices_mut().apply(Update::Probe { id: "거실-PC".into(), ok: true });
+        a.set_tuning_store(Some(store.clone()));
         a.open_settings(true);
     });
-    h.snapshot("settings_panel");
+    h.snapshot("settings_auto");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The 전송 현황 window's content, as its own OS window shows it.
+struct StatusPreview {
+    hist: tailpipe::gui::history::History,
+    rows: Vec<tailpipe::gui::status_window::JobRow>,
+}
+
+impl eframe::App for StatusPreview {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let pal = tailpipe::gui::theme::current(ui.ctx());
+        egui::CentralPanel::no_frame()
+            .show(ui, |ui| tailpipe::gui::status_window::show(ui, &pal, &self.hist, &self.rows, Some(2.0)));
+    }
+}
+
+#[test]
+fn snap_status_window() {
+    use tailpipe::gui::history::{History, Sample};
+    use tailpipe::gui::status_window::{self, JobRow};
+    const MIB: f64 = 1024.0 * 1024.0;
+    let mut hist = History::new();
+    // Four minutes of a Wi-Fi push: ramp up, a dip, then steady near 9.6 MB/s.
+    for i in 0..240 {
+        let t = i as f64;
+        let base = if i < 20 {
+            9.6 * t / 20.0
+        } else if (120..140).contains(&i) {
+            5.5
+        } else {
+            9.6
+        };
+        let wobble = ((t * 0.7).sin() * 0.4 + (t * 0.13).cos() * 0.3) * (base / 9.6);
+        let net = (base + wobble).max(0.0) * MIB;
+        hist.push(Sample {
+            net_bps: net,
+            data_bps: net * 0.97,
+            raw_bps: net,
+            payload_bps: net * 0.97,
+            tcp_retrans_bps: net * 0.002,
+            tcp_out_bps: net,
+            rtt_ms: 31.0,
+        });
+    }
+    let rows = vec![JobRow {
+        dir: Direction::Push,
+        what: "2026".into(),
+        dest: "HOME-NAS /backup".into(),
+        net_bps: 9.8 * MIB,
+        data_bps: 9.5 * MIB,
+        rtt_ms: 31.0,
+        retrans_pct: Some(0.2),
+        streams: 4,
+        slab: 4 << 20,
+        zstd: 3,
+    }];
+    let mut h =
+        Harness::builder().with_size(status_window::SIZE).with_theme(egui::Theme::Light).wgpu().build_eframe(|cc| {
+            tailpipe::gui::theme::install(&cc.egui_ctx);
+            StatusPreview { hist, rows }
+        });
+    h.run();
+    h.snapshot("status_window");
+}
+
+/// The top bar's chart button opens and closes the 전송 현황 window.
+#[test]
+fn chart_button_toggles_the_status_window() {
+    use egui_kittest::kittest::Queryable;
+    let mut h = harness(egui::Theme::Light, |_| {});
+    assert!(!h.state().status_shown());
+    h.get_by_label(egui_phosphor::regular::CHART_LINE).click();
+    h.run();
+    assert!(h.state().status_shown());
 }
 
 const SETUP_SIZE: [f32; 2] = [720.0, 720.0];

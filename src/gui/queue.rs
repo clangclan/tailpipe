@@ -481,6 +481,16 @@ impl Queue {
         st.snap.views.clone()
     }
 
+    /// The counters of every job that is connecting or running, for the 전송 현황 window.
+    pub fn live_stats(&self) -> Vec<(u64, JobSpec, crate::telemetry::Snapshot)> {
+        let st = self.inner.lock();
+        st.jobs
+            .iter()
+            .filter(|r| matches!(r.state, JobState::Connecting | JobState::Running))
+            .map(|r| (r.id, r.spec.clone(), r.stats.snapshot()))
+            .collect()
+    }
+
     /// Jobs waiting for a same-name answer.
     pub fn waiting_for_answer(&self) -> HashSet<u64> {
         let st = self.inner.lock();
@@ -587,10 +597,15 @@ mod tests {
         let stats = st.jobs[0].stats.clone();
         drop(st);
         assert_eq!(q.jobs()[0].state, JobState::Connecting);
+        stats.data_bytes.store(42, std::sync::atomic::Ordering::Relaxed);
+        let live = q.live_stats();
+        assert_eq!(live.len(), 1);
+        assert_eq!((live[0].0, live[0].2.data_bytes), (1, 42));
         stats.files_total.store(3, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(q.jobs()[0].state, JobState::Running, "progress is read again without a change");
         q.inner.lock().finish(1, JobState::Done);
         assert_eq!(q.jobs()[0].state, JobState::Done);
+        assert!(q.live_stats().is_empty(), "a finished job is not live");
         assert_eq!(q.waiting_for_answer().len(), 0);
     }
 }
