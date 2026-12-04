@@ -1178,7 +1178,11 @@ mod tests {
                         got.push(elapsed_ms);
                     }
                 }
-                write_msg(&mut client, &Msg::Finish(crate::proto::SessionTotals { files: 0, raw_bytes: 0, wire_bytes: 0 })).unwrap();
+                write_msg(
+                    &mut client,
+                    &Msg::Finish(crate::proto::SessionTotals { files: 0, raw_bytes: 0, wire_bytes: 0 }),
+                )
+                .unwrap();
                 (got, client)
             });
             let ended = bench_reports(&ctrl, start, &st);

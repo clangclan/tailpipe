@@ -436,7 +436,8 @@ mod tests {
 
     /// A store with a fast-LAN measurement of `HOST` (-> 16 MiB slabs, 6 streams, level 6).
     fn setup(name: &str) -> (Config, PathBuf) {
-        let dir = std::env::temp_dir().join(format!("tailpipe-client-{name}-{}", hex::encode(auth::random_bytes::<6>())));
+        let dir =
+            std::env::temp_dir().join(format!("tailpipe-client-{name}-{}", hex::encode(auth::random_bytes::<6>())));
         let path = dir.join("tuning.json");
         let run = |bps: f64| RunResult { bytes_per_sec: bps, rtt_ms: 0.5, retrans_pct: None };
         let d = DirResult { one: run(110e6), four: run(280e6) };
@@ -447,7 +448,10 @@ mod tests {
             cpu: CpuProfile { cores: 24, zstd_mbps: vec![(1, 500.0), (3, 250.0), (6, 90.0), (9, 50.0)] },
         };
         Store::open(&path).put(HOST, &profile).unwrap();
-        let cfg = Config { psk: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff".into(), ..Default::default() };
+        let cfg = Config {
+            psk: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff".into(),
+            ..Default::default()
+        };
         (cfg, path)
     }
 
