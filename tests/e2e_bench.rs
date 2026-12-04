@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tailpipe::abort::Abort;
-use tailpipe::bench::{self, Dir};
+use tailpipe::bench::{self, BenchError, Dir};
 use tailpipe::client::{self, Options};
 use tailpipe::conflict::{Conflict, OnConflict, Resolver};
 use tailpipe::telemetry::Ui;
@@ -59,6 +59,60 @@ fn bench_frees_the_session_slot() {
     let s = client::push(&cfg, &slash(&src), HOST, "", &quiet()).unwrap();
     assert_eq!(s.files_transferred, 1);
     assert_eq!(std::fs::read(root.join("a.txt")).unwrap(), b"after the measurements");
+}
+
+/// A 0.3.x server on 127.0.0.1: authenticates the client as the real one does, then answers
+/// op 4 with INTERNAL "unknown operation 4" and closes. Returns its address and a receiver
+/// that gets whether the client's MAC was right once the server is done.
+fn old_server() -> (u16, crossbeam_channel::Receiver<bool>) {
+    use tailpipe::proto::{HelloAck, Msg, read_msg_pre_auth, status, write_msg};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let (done_tx, done_rx) = crossbeam_channel::bounded(1);
+    std::thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let Msg::Hello(h) = read_msg_pre_auth(&mut s).unwrap() else { panic!("expected HELLO") };
+        assert_eq!(h.op, 4);
+        let server_nonce: [u8; 32] = tailpipe::auth::random_bytes();
+        write_msg(&mut s, &Msg::AuthChallenge(server_nonce)).unwrap();
+        let Msg::AuthResponse { nonce, mac } = read_msg_pre_auth(&mut s).unwrap() else { panic!("expected AUTH") };
+        let psk = hex::decode(PSK).unwrap();
+        let authed = tailpipe::auth::verify(&psk, &server_nonce, &nonce, &mac);
+        let ack = HelloAck {
+            status: status::INTERNAL,
+            session_id: [0; 16],
+            slab_size: 0,
+            streams: 0,
+            message: "unknown operation 4".into(),
+            proof: None,
+        };
+        write_msg(&mut s, &Msg::HelloAck(ack)).unwrap();
+        let _ = s.shutdown(std::net::Shutdown::Write);
+        // The client closes its end; nothing else arrives.
+        let mut rest = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut s, &mut rest);
+        done_tx.send(authed && rest.is_empty()).unwrap();
+    });
+    (port, done_rx)
+}
+
+#[test]
+fn bench_against_an_old_server_is_unsupported() {
+    let (port, done) = old_server();
+    let mut cfg = tailpipe::config::Config::default();
+    cfg.psk = PSK.into();
+    cfg.port = port;
+    cfg.dev.allow_loopback = true;
+    let t = Instant::now();
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    std::thread::spawn(move || tx.send(bench::run(&cfg, HOST, Dir::Upload, 1, SHORT, &Abort::new())).unwrap());
+    let res = rx.recv_timeout(Duration::from_secs(10)).expect("the measurement hangs");
+    let e = res.unwrap_err();
+    assert_eq!(e.downcast_ref::<BenchError>(), Some(&BenchError::Unsupported("unknown operation 4".into())), "{e:#}");
+    assert!(format!("{e:#}").contains("0.4.0 or newer needed"), "{e:#}");
+    assert!(t.elapsed() < Duration::from_secs(5), "the refusal took {:?}", t.elapsed());
+    assert!(done.recv_timeout(Duration::from_secs(5)).expect("the old server hangs"), "authenticated, then closed");
 }
 
 #[test]

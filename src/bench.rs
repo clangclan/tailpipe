@@ -158,12 +158,12 @@ pub fn network(cfg: &Config, host: &str, ab: &Abort, progress: impl Fn(u32)) -> 
 fn explain(e: anyhow::Error) -> anyhow::Error {
     let Some(r) = e.downcast_ref::<Refused>() else { return e };
     match r.status {
-        status::BUSY => anyhow!("the peer is busy with another transfer"),
-        status::DENIED => anyhow!("{}", r.message),
+        status::BUSY => anyhow::Error::new(BenchError::Busy),
+        status::DENIED => anyhow::Error::new(BenchError::Denied(r.message.clone())),
         // A wrong key is not an old version: keep the usual refusal (the GUI recognises it).
         status::AUTH_FAILED => e,
         // A 0.3.x server answers the unknown op with INTERNAL "unknown operation 4".
-        _ => anyhow!("the peer's Tailpipe cannot measure (0.4.0 or newer needed): {}", r.message),
+        _ => anyhow::Error::new(BenchError::Unsupported(r.message.clone())),
     }
 }
 
@@ -390,6 +390,10 @@ mod tests {
         );
         let denied = explain(refused(status::DENIED, "transfers are disabled on this server"));
         assert_eq!(format!("{denied}"), "transfers are disabled on this server");
+        let typed = |e: &anyhow::Error| e.downcast_ref::<BenchError>().cloned();
+        assert_eq!(typed(&old), Some(BenchError::Unsupported("unknown operation 4".into())));
+        assert_eq!(typed(&explain(refused(status::BUSY, "x"))), Some(BenchError::Busy));
+        assert_eq!(typed(&denied), Some(BenchError::Denied("transfers are disabled on this server".into())));
         let key = explain(refused(status::AUTH_FAILED, "wrong pre-shared key"));
         assert_eq!(key.downcast_ref::<Refused>().map(|r| r.status), Some(status::AUTH_FAILED));
         let other = explain(anyhow!("connect to 100.64.0.2:47800: timed out"));
