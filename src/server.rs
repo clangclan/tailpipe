@@ -1495,16 +1495,23 @@ mod tests {
         let start = Instant::now();
         let reports = std::thread::scope(|sc| {
             let data_start = &st.data_start;
-            sc.spawn(move || {
-                // The client dials its streams for a while after HELLO_ACK.
-                std::thread::sleep(Duration::from_millis(400));
-                let _ = data_start.set(Instant::now());
-            });
             let reader = sc.spawn(move || {
                 let mut got = Vec::new();
-                while got.len() < 3 {
+                for _ in 0..8 {
                     if let Msg::BenchReport { elapsed_ms, .. } = crate::proto::read_msg(&mut client).unwrap() {
-                        got.push(elapsed_ms);
+                        if let Some(bound_at) = data_start.get() {
+                            assert!(u128::from(elapsed_ms) <= bound_at.elapsed().as_millis(), "{elapsed_ms}");
+                            if elapsed_ms != 0 {
+                                got.push(elapsed_ms);
+                                if got.len() == 2 {
+                                    break;
+                                }
+                            }
+                        } else {
+                            // Bind only after seeing a report with no data connection bound.
+                            assert_eq!(elapsed_ms, 0);
+                            data_start.set(Instant::now()).unwrap();
+                        }
                     }
                 }
                 write_msg(
@@ -1519,10 +1526,7 @@ mod tests {
             reader.join().unwrap()
         });
         let (got, _client) = reports;
-        // At 250 ms nothing is bound yet; at 500 and 750 ms the bind was about 400 ms in.
-        assert_eq!(got[0], 0, "{got:?}");
-        assert!((50..=250).contains(&got[1]), "{got:?}");
-        assert!((300..=500).contains(&got[2]), "{got:?}");
+        assert!(matches!(got.as_slice(), [first, second] if second > first), "{got:?}");
         ctrl.close(Duration::from_millis(100));
     }
 }
