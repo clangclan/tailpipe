@@ -227,6 +227,40 @@ fn refuses_bad_paths_and_keys() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn mac_push_normalizes_source_and_destination_names() {
+    use unicode_normalization::UnicodeNormalization;
+
+    fn sole_name(dir: &Path) -> String {
+        let names: Vec<_> =
+            std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        assert_eq!(names.len(), 1, "{names:?}");
+        names.into_iter().next().unwrap()
+    }
+
+    let dir = scratch("nfc-mac");
+    let src = dir.join("src");
+    let root = dir.join("share");
+    let folder: String = "한글 폴더".nfd().collect();
+    let file: String = "받침 있는 파일.txt".nfd().collect();
+    write(&src.join(&folder).join(&file), b"content");
+    assert_eq!(sole_name(&src), folder);
+    assert_eq!(sole_name(&src.join(&folder)), file);
+    let srv = TestServer::start(&root, |_| {});
+
+    let s = push(&srv, &src.join(&folder).to_string_lossy(), "", &quiet()).unwrap();
+    assert!(s.ok(), "{:?}", s.failures);
+    assert_eq!(s.files_transferred, 1);
+    for base in [&src, &root] {
+        assert_eq!(sole_name(base), "한글 폴더");
+        assert_eq!(sole_name(&base.join("한글 폴더")), "받침 있는 파일.txt");
+        assert_eq!(std::fs::read(base.join("한글 폴더/받침 있는 파일.txt")).unwrap(), b"content");
+    }
+    drop(srv);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn recovers_from_dropped_data_streams() {
     let dir = scratch("drop");
@@ -689,7 +723,7 @@ fn no_question_when_nothing_conflicts() {
             Ok(vec![false; c.len()])
         })
     };
-    let opts = Options { on_conflict: OnConflict::Ask(resolver), ..quiet() };
+    let opts = Options { on_conflict: OnConflict::Ask(resolver), busy_retry: Some(Duration::from_secs(3)), ..quiet() };
     assert_eq!(push(&srv, &slash(&src), "", &opts).expect("first push").files_transferred, 4);
     assert_eq!(push(&srv, &slash(&src), "", &opts).expect("second push").files_up_to_date, 4);
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
@@ -745,7 +779,12 @@ fn auto_push_uses_the_stored_measurement() {
 
     // A pull from the same host uses the download measurement and asks the server to adapt.
     let stats = Arc::new(Stats::default());
-    let opts = Options { stats: Some(stats.clone()), tuning_store: Some(store), ..quiet() };
+    let opts = Options {
+        stats: Some(stats.clone()),
+        tuning_store: Some(store),
+        busy_retry: Some(Duration::from_secs(3)),
+        ..quiet()
+    };
     let s = pull(&srv, "", &back.to_string_lossy(), &opts).expect("auto pull");
     assert!(s.ok(), "{:?}", s.failures);
     assert_same_tree(&src, &back);

@@ -9,9 +9,9 @@ use eframe::egui::{self, Align, Align2, Color32, FontId, Id, Layout, RichText, S
 use egui_phosphor::regular as icon;
 
 use super::paint;
-use super::settings::{FolderPicker, ShareForm, key_input, run_admin, share_fields, write_temp};
+use super::settings::{BAD_KEY, FolderPicker, NO_FOLDER, ShareForm, key_input, run_admin, share_fields, write_temp};
 use super::theme::{self, Palette};
-use crate::config::{Config, FILE_NAME, TransferConfig, generate_psk, program_data_path, write_atomic};
+use crate::config::{Config, FILE_NAME, TransferConfig, generate_psk, program_data_path, psk_valid, write_atomic};
 use crate::install::{Installed, Layout as InstallLayout, Plan, Share, render_config, version_newer};
 
 /// Width of the setup card.
@@ -472,9 +472,6 @@ pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
     }
 }
 
-pub const BAD_KEY: &str = "연결 키는 32자리 이상, 짝수 자리의 16진수입니다.";
-pub const NO_FOLDER: &str = "공유할 폴더를 고르세요.";
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyMode {
     /// This is the first PC: make a key.
@@ -545,11 +542,6 @@ impl SetupForm {
             transfer: self.transfer.clone(),
         })
     }
-}
-
-/// A connection key: whatever the config accepts (hex, at least 16 bytes; `keygen` makes 32).
-pub fn psk_valid(s: &str) -> bool {
-    crate::config::psk_valid(s)
 }
 
 #[cfg(test)]

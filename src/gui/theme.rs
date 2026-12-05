@@ -1,10 +1,10 @@
-//! Look: Malgun Gothic + Phosphor icons, neutral greys with one blue accent, light and dark.
+//! System Korean fonts, Phosphor icons, and light and dark palettes.
 
 use eframe::egui::{
     self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Margin, Stroke, TextStyle, Theme,
     Visuals,
 };
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// Height of a tree or table row.
 pub const ROW_H: f32 = 26.0;
@@ -113,23 +113,38 @@ fn visuals(dark: bool) -> Visuals {
     v
 }
 
-fn add_malgun(fonts: &mut FontDefinitions) {
+#[cfg(windows)]
+fn korean_font_path() -> std::path::PathBuf {
     let dir = std::env::var_os("WINDIR").map(std::path::PathBuf::from).unwrap_or_else(|| r"C:\Windows".into());
-    let Ok(bytes) = std::fs::read(dir.join(r"Fonts\malgun.ttf")) else { return };
-    fonts.font_data.insert("malgun".into(), Arc::new(FontData::from_owned(bytes)));
+    dir.join(r"Fonts\malgun.ttf")
+}
+
+#[cfg(target_os = "macos")]
+fn korean_font_path() -> std::path::PathBuf {
+    // The collection's first face is Apple SD Gothic Neo Regular.
+    "/System/Library/Fonts/AppleSDGothicNeo.ttc".into()
+}
+
+fn add_korean_font(fonts: &mut FontDefinitions) {
+    static SYSTEM_FONT: OnceLock<Option<Arc<FontData>>> = OnceLock::new();
+    let font =
+        SYSTEM_FONT.get_or_init(|| std::fs::read(korean_font_path()).ok().map(FontData::from_owned).map(Arc::new));
+    let Some(font) = font else { return };
+    let name = "system-korean";
+    fonts.font_data.insert(name.into(), font.clone());
     if let Some(f) = fonts.families.get_mut(&FontFamily::Proportional) {
-        f.insert(0, "malgun".into());
+        f.insert(0, name.into());
     }
-    // Monospace keeps its own Latin glyphs and borrows Hangul from Malgun.
+    // Monospace keeps its own Latin glyphs and borrows Hangul from the system font.
     if let Some(f) = fonts.families.get_mut(&FontFamily::Monospace) {
-        f.push("malgun".into());
+        f.push(name.into());
     }
 }
 
 /// Fonts, text sizes, spacing and both themes.
 pub fn install(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
-    add_malgun(&mut fonts);
+    add_korean_font(&mut fonts);
     egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
     ctx.set_fonts(fonts);
     ctx.all_styles_mut(|s| {

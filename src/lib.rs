@@ -21,7 +21,7 @@ pub mod dirsize;
 #[cfg(windows)]
 pub mod elevate;
 pub mod fsio;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub mod gui;
 #[cfg(windows)]
 pub mod install;

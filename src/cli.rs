@@ -19,7 +19,7 @@ use tailpipe::telemetry::Ui;
     about = "Tailpipe - fast bulk file transfer between machines on a Tailscale tailnet"
 )]
 struct Cli {
-    /// Config file (default: $TAILPIPE_CONFIG, else tailpipe.toml next to the executable)
+    /// Config file (overrides $TAILPIPE_CONFIG and the default locations)
     #[arg(long, global = true, value_name = "FILE")]
     config: Option<PathBuf>,
     /// Debug logging

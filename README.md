@@ -5,7 +5,7 @@
 <h1 align="center">Tailpipe</h1>
 
 <p align="center">
-  Tailscale로 이어진 Windows PC끼리 대용량 파일을 빠르게 주고받습니다.
+  Windows와 Mac에서 Tailscale로 대용량 파일을 빠르게 주고받습니다.
 </p>
 
 <p align="center">
@@ -13,11 +13,13 @@
   <a href="https://github.com/clangclan/tailpipe/actions/workflows/ci.yml"><img src="https://github.com/clangclan/tailpipe/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue" alt="AGPL-3.0"></a>
   <img src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4" alt="Windows 10 | 11">
+  <img src="https://img.shields.io/badge/macOS-13%2B-555555" alt="macOS 13 이상">
 </p>
 
 <p align="center">
   <a href="https://github.com/clangclan/tailpipe/releases/latest"><b>내려받기</b></a> ·
   <a href="#설치">설치</a> ·
+  <a href="#macos">macOS</a> ·
   <a href="#사용">사용</a> ·
   <a href="#업데이트">업데이트</a> ·
   <a href="#명령줄-tailpipe-cli">명령줄</a>
@@ -45,6 +47,8 @@
 - **원클릭 업데이트**: 새 버전이 나오면 버튼 하나로 받아 설치합니다. 서명이 맞는 파일만 설치합니다.
 
 ## 설치
+
+Windows 설치 방법입니다. Mac은 [macOS](#macos) 항목을 참고하세요.
 
 1. [최신 릴리스](https://github.com/clangclan/tailpipe/releases/latest)에서 `tailpipe.exe`와 `tailpipe-cli.exe`를 받아 같은 폴더에 둡니다.
 2. `tailpipe.exe`를 실행하면 설치 화면이 뜹니다.
@@ -83,13 +87,36 @@
 
 </details>
 
+## macOS
+
+macOS 13 이상에서 [Tailscale](https://tailscale.com/docs/install/mac)을 연결하세요. Mac에서 Rust stable과 Xcode Command Line Tools를 준비한 뒤, 이 저장소에서 아래 명령을 실행하면 현재 Mac의 아키텍처에 맞는 앱이 만들어집니다.
+
+```sh
+sh tools/build-macos.sh
+open target/macos/Tailpipe.app
+```
+
+로컬에서 빠르게 확인할 때는 `sh tools/build-macos.sh --debug`로 개발용 앱을 빌드할 수 있습니다.
+
+처음 열면 **설정 → 연결 키**에서 상대 기기의 키를 붙여넣거나 새로 만든 뒤 **적용**을 누릅니다. 같은 키를 쓰는 Windows와 Mac 사이에서 상대가 공유 중인 폴더를 열고 **보내기**와 **받기**를 사용할 수 있습니다. 설정 파일의 기본 위치는 `~/.config/tailpipe/tailpipe.toml`입니다.
+
+Mac에서 **보내기**를 시작하면 연결이 성립한 뒤 전송 대상의 원본 파일명과 폴더명을 NFC로 바꿉니다. 받는 쪽에도 NFC 이름이 전달됩니다. 이름이 겹치거나 원본을 바꿀 수 없는 경우 해당 전송을 중단합니다. 다른 기기에서 Mac 공유 폴더를 내려받을 때는 내려받는 쪽에 NFC 이름을 전달합니다.
+
+다른 기기에서 이 Mac의 폴더를 열게 하려면 **설정 → 이 Mac 공유**에서 폴더와 올리기·내려받기 권한을 지정하고 **적용**을 누르세요. 터미널에서 다음 명령을 실행하는 동안 해당 폴더를 공유합니다. 공유 설정을 바꾸면 서버를 다시 실행하세요.
+
+```sh
+target/macos/Tailpipe.app/Contents/MacOS/tailpipe-cli serve
+```
+
+명령줄에서 `push`, `pull`, `addrs` 등도 같은 `tailpipe-cli`로 실행합니다. GitHub Actions의 macOS 빌드는 Apple Silicon과 Intel용 `Tailpipe.zip`을 각각 아티팩트로 보관합니다.
+
 ## 사용
 
 위쪽 막대에서 상대 기기를 고릅니다. 같은 tailnet의 기기가 온라인 여부와 함께 나옵니다. 오른쪽 위에서 화면 배치를 바꿀 수 있습니다.
 
 | 화면 | 쓰는 법 |
 | :--- | :--- |
-| **나란히** | 왼쪽은 내 PC, 오른쪽은 상대 PC의 공유 폴더입니다. 항목을 고르고 가운데 **보내기 →** / **← 받기**를 누르거나, 한쪽에서 다른 쪽 폴더로 끌어다 놓습니다. Windows 탐색기에서 끌어다 놓아도 됩니다. |
+| **나란히** | 왼쪽은 내 PC, 오른쪽은 상대 PC의 공유 폴더입니다. 항목을 고르고 가운데 **보내기 →** / **← 받기**를 누르거나, 한쪽에서 다른 쪽 폴더로 끌어다 놓습니다. Windows 탐색기나 Finder에서 끌어다 놓아도 됩니다. |
 | **탐색기** | 왼쪽은 기기 목록, 가운데는 상대 공유 폴더의 트리, 오른쪽은 열린 폴더의 내용입니다. 목록에 없는 기기는 아래 **직접 입력**에 이름이나 주소를 넣습니다. **내려받기**는 받을 폴더를 묻고, **올리기**는 보낼 파일이나 폴더를 고르게 합니다. |
 
 폴더 용량은 목록이 뜬 뒤 하위 폴더까지 세어 채웁니다.
@@ -141,6 +168,8 @@
 설치한 Tailpipe에서 **적용**을 누르면 관리자 권한 확인 창이 한 번 뜹니다. 방화벽 규칙을 추가하지 못해도 설정은 적용하고, 그 사실을 알려 줍니다.
 
 ## 업데이트
+
+Windows에 설치한 Tailpipe의 업데이트 방법입니다. Mac에서는 새 버전의 앱을 직접 빌드해 교체합니다.
 
 설치한 Tailpipe는 시작할 때와 6시간마다 새 버전이 있는지 확인합니다. 새 버전이 있으면 위쪽 막대에 **업데이트** 버튼이 나옵니다. 누르면 다음 순서로 진행합니다.
 
@@ -210,7 +239,7 @@ tailpipe-cli bench HOST                    # HOST와의 속도와 이 PC의 압�
 
 관리자 권한으로 `tailpipe-cli service install`을 실행하면 선택한 설정을 `C:\ProgramData\Tailpipe\tailpipe.toml`에 적용하고, 서비스는 `Program Files\Tailpipe`에 설치한 CLI를 사용합니다. 이후 공유 설정을 바꾸려면 설치된 설정을 수정하세요.
 
-측정 결과는 `%LOCALAPPDATA%\Tailpipe\tuning.json`에 기기별로 저장되고, 창 프로그램과 명령줄이 함께 씁니다.
+측정 결과는 Windows의 `%LOCALAPPDATA%\Tailpipe\tuning.json` 또는 Mac의 `~/.config/tailpipe/tuning.json`에 기기별로 저장됩니다. 창 프로그램과 명령줄이 함께 씁니다.
 
 ## 설정 파일
 
@@ -236,9 +265,11 @@ tailpipe-cli bench HOST                    # HOST와의 속도와 이 PC의 압�
 3. exe 옆의 `tailpipe.toml` (설치하지 않고 실행할 때)
 4. `C:\ProgramData\Tailpipe\tailpipe.toml` (설치했을 때. Windows가 아니면 `~/.config/tailpipe/tailpipe.toml`)
 
-로그는 설정 파일과 같은 폴더의 `tailpipe.log`에 남습니다.
+Windows 공유 서비스의 기본 로그는 설정 파일과 같은 폴더의 `tailpipe.log`입니다. Mac 창의 로그는 기본 설정 파일 옆 `tailpipe.gui.log`에 남습니다. Mac에서 `tailpipe-cli serve`를 실행하면 터미널에 서버 로그가 표시됩니다.
 
 ## 직접 빌드하기
+
+macOS에서는 [앱 빌드 명령](#macos)과 `cargo test`를 사용합니다.
 
 Rust(stable)와 Windows SDK가 필요합니다. Windows SDK의 `rc.exe`로 아이콘과 버전 정보를 넣습니다.
 

@@ -342,11 +342,15 @@ fn unauthenticated_connections_are_capped_per_address() {
     let silent: Vec<TcpStream> =
         (0..tailpipe::server::MAX_PRE_AUTH_PER_IP).map(|_| TcpStream::connect(srv.addr).unwrap()).collect();
     std::thread::sleep(Duration::from_millis(300));
-    let mut extra = TcpStream::connect(srv.addr).unwrap();
+    let extra = socket2::Socket::new(socket2::Domain::for_address(srv.addr), socket2::Type::STREAM, None).unwrap();
     extra.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let t = Instant::now();
-    let r = extra.read(&mut [0u8; 8]);
-    assert!(matches!(r, Ok(0) | Err(_)) && t.elapsed() < Duration::from_secs(3), "{r:?} after {:?}", t.elapsed());
+    // The peer's reset can arrive before connect returns, especially on macOS.
+    let r = extra
+        .connect_timeout(&srv.addr.into(), Duration::from_secs(5))
+        .and_then(|()| TcpStream::from(extra).read(&mut [0u8; 8]));
+    let reset = matches!(&r, Err(e) if matches!(e.kind(), std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted));
+    assert!((matches!(r, Ok(0)) || reset) && t.elapsed() < Duration::from_secs(3), "{r:?} after {:?}", t.elapsed());
     drop(silent);
     // The places come back once those connections end.
     let deadline = Instant::now() + Duration::from_secs(5);

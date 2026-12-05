@@ -343,6 +343,15 @@ pub fn push(cfg: &Config, source: &str, host: &str, remote_dir: &str, opts: &Opt
     if adaptive {
         c.params.adaptive_zstd = Some(tune::AUTO_MAX_LEVEL.max(cfg.transfer.zstd_level));
     }
+    #[cfg(target_os = "macos")]
+    let en = match en.rename_originals(&c.abort) {
+        Ok(en) => en,
+        Err(e) => {
+            let res = Err(e);
+            session::close(c.ctrl, &res);
+            return res;
+        }
+    };
     let res = crate::sender::run(
         &c.ctrl,
         SendConns::Dial(c.dialer),

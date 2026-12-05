@@ -159,7 +159,9 @@ fn source_changed_after_the_manifest_never_commits() {
     assert!(!has_partial_files(&root), "the receiver discards the part");
 
     // Sent again, the new content arrives whole.
-    let s = push(&srv, &slash(&src), "", &quiet()).expect("second push");
+    // The previous session can still be releasing its destination reservation.
+    let opts = Options { busy_retry: Some(Duration::from_secs(3)), ..quiet() };
+    let s = push(&srv, &slash(&src), "", &opts).expect("second push");
     assert!(s.ok(), "{:?}", s.failures);
     assert_eq!(std::fs::read(root.join(CHANGED_BEFORE_OPEN)).unwrap(), b"SECOND-COMPLETE");
     drop(srv);

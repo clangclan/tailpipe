@@ -2,7 +2,9 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock, Weak};
+#[cfg(windows)]
+use std::sync::Weak;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
@@ -27,6 +29,7 @@ use super::source::{LocalSource, RemoteSource, RootKind, Source, local_roots};
 use super::status_window::{self, CpuMeter};
 use super::theme::{self, Palette};
 use super::tree::{LoadReq, Mods, NodeIcon, NodePath, PathStyle, RootSpec, TreeModel};
+#[cfg(windows)]
 use super::updater::{Outcome, Updater};
 use crate::config::Config;
 use crate::tune::StoreFile;
@@ -52,7 +55,7 @@ pub fn local_root_specs() -> Vec<RootSpec> {
                 RootKind::Quick => NodeIcon::Quick,
                 RootKind::Drive => NodeIcon::Drive,
             },
-            style: PathStyle::Windows,
+            style: if cfg!(windows) { PathStyle::Windows } else { PathStyle::Posix },
         })
         .collect()
 }
@@ -60,6 +63,10 @@ pub fn local_root_specs() -> Vec<RootSpec> {
 /// Read the window's config. A config that cannot be read becomes the default one (no key),
 /// with the reason to show.
 pub fn load_config(path: &Path) -> (Config, Option<String>) {
+    #[cfg(target_os = "macos")]
+    if matches!(path.try_exists(), Ok(false)) {
+        return (Config::default(), Some("다른 기기의 연결 키를 붙여넣거나 새 키를 만든 뒤 적용하세요.".into()));
+    }
     match Config::load(path) {
         Ok(c) => (c, None),
         Err(e) => {
@@ -223,9 +230,11 @@ pub struct App {
     roots_tx: Sender<Vec<RootSpec>>,
     roots_rx: Receiver<Vec<RootSpec>>,
     /// Ends the drive watcher when the window goes.
+    #[cfg(windows)]
     alive: Arc<()>,
     file_dialog: Option<FileDialog>,
     /// The top bar's update button (idle unless offered).
+    #[cfg(windows)]
     updater: Updater,
     /// What the 전송 현황 window draws; sampled every frame, open or not.
     pub(super) history: History,
@@ -265,6 +274,7 @@ impl App {
         app.config_error = config_error;
         app.set_tuning_store(Some(crate::tune::Store::default_path()));
         app.roots_source = Some(local_root_specs);
+        #[cfg(windows)]
         app.watch_drives();
         if let Some(s) = storage {
             app.restore(s);
@@ -338,8 +348,10 @@ impl App {
             roots_source: None,
             roots_tx,
             roots_rx,
+            #[cfg(windows)]
             alive: Arc::new(()),
             file_dialog: None,
+            #[cfg(windows)]
             updater: Updater::new(),
             history: History::new(),
             status_open: false,
@@ -396,6 +408,7 @@ impl App {
     }
 
     /// Watch the drive letters (a cheap bitmask) and read the roots again when they change.
+    #[cfg(windows)]
     fn watch_drives(&self) {
         let Some(read) = self.roots_source else { return };
         let (tx, wake, alive) = (self.roots_tx.clone(), self.wake.clone(), Arc::downgrade(&self.alive));
@@ -525,6 +538,15 @@ impl App {
         }
         for f in self.queue.finished_since(self.finished_mark) {
             self.finished_mark = self.finished_mark.max(f.seq);
+            #[cfg(target_os = "macos")]
+            if f.spec.dir == Direction::Push {
+                // A push can compose names in the source, including inside an open folder.
+                for path in f.spec.local.ancestors().take(2) {
+                    for q in self.local.refresh(&path.to_string_lossy()) {
+                        self.pending.push((LOCAL_TREE, q));
+                    }
+                }
+            }
             if !matches!(f.state, JobState::Done | JobState::PartlyFailed) {
                 continue;
             }
@@ -712,7 +734,7 @@ impl App {
         self.pick(if folder { Pick::UploadFolder(t, dest) } else { Pick::UploadFiles(t, dest) });
     }
 
-    /// Show `dialog` instead of the Windows file dialogs (tests).
+    /// Show `dialog` instead of the native file dialogs (tests).
     pub fn set_file_dialog(&mut self, dialog: FileDialog) {
         self.file_dialog = Some(dialog);
     }
@@ -890,11 +912,13 @@ impl App {
     }
 
     /// Offer the update `m` on the top bar (what a background check does when it finds one).
+    #[cfg(windows)]
     pub fn offer_update(&mut self, m: crate::update::Manifest) {
         self.updater.offer(m);
     }
 
     /// This window is the installed copy: clear old downloads and look for updates.
+    #[cfg(windows)]
     pub fn start_update_checks(&self, ctx: &egui::Context) {
         if let Some(root) = crate::update::staging_root() {
             crate::update::Staging::clean_abandoned(&root);
@@ -909,6 +933,7 @@ impl App {
     /// Take in the updater's news: a failure goes to the banner. An installed update starts the
     /// new copy and closes this window without asking, once no transfer runs (one queued while
     /// the install ran would otherwise be cut off).
+    #[cfg(windows)]
     fn poll_updater(&mut self, ctx: &egui::Context) {
         let busy = self.queue.busy();
         match self.updater.poll(ctx, busy) {
@@ -1018,8 +1043,11 @@ impl App {
     fn top_bar(&mut self, ui: &mut Ui, pal: &Palette) {
         let frame = egui::Frame::new().fill(pal.surface).inner_margin(Margin::symmetric(14, 8));
         let (settings_open, view, status_open) = (self.settings_open, self.view, self.status_open);
+        #[cfg(windows)]
         let update = self.updater.button(self.preview.is_none() && self.queue.busy());
-        let (_, (gear, chart, new_view, update_clicked)) = egui::Panel::top("top-bar")
+        #[cfg(windows)]
+        let mut update_clicked = false;
+        let (_, (gear, chart, new_view)) = egui::Panel::top("top-bar")
             .frame(frame)
             .show(ui, |ui| {
                 egui::Sides::new().height(32.0).show(
@@ -1041,8 +1069,11 @@ impl App {
                         let chart = ui.add(chart).on_hover_text("전송 현황 창을 엽니다").clicked();
                         ui.add_space(8.0);
                         let new_view = view_switch(ui, pal, view);
-                        let update_clicked = update.is_some_and(|b| update_button(ui, pal, b));
-                        (gear, chart, new_view, update_clicked)
+                        #[cfg(windows)]
+                        {
+                            update_clicked = update.is_some_and(|b| update_button(ui, pal, b));
+                        }
+                        (gear, chart, new_view)
                     },
                 )
             })
@@ -1056,9 +1087,9 @@ impl App {
         if let Some(v) = new_view {
             self.view = v;
         }
+        #[cfg(windows)]
         if update_clicked && self.preview.is_none() {
-            let ctx = ui.ctx().clone();
-            self.updater.start(&ctx, self.queue.busy());
+            self.updater.start(ui.ctx(), self.queue.busy());
         }
     }
 
@@ -1175,7 +1206,7 @@ impl App {
         }
     }
 
-    /// Where files dropped from Windows Explorer go: the open (explorer) or chosen
+    /// Where files dropped from the OS go: the open (explorer) or chosen
     /// (side-by-side) peer folder.
     fn drop_target(&self) -> Option<String> {
         let r = self.remote.as_ref()?;
@@ -1321,6 +1352,7 @@ impl App {
 }
 
 /// The update button (see [`Updater::button`]); true when clicked.
+#[cfg(windows)]
 fn update_button(ui: &mut Ui, pal: &Palette, b: super::updater::ButtonView) -> bool {
     ui.add_space(8.0);
     let text = format!("{}  {}", icon::ARROW_CIRCLE_UP, b.label);
@@ -1373,6 +1405,7 @@ impl eframe::App for App {
         // Settings first: an applied key or port takes effect before the peer is (re)opened.
         self.poll_settings();
         self.poll_measure();
+        #[cfg(windows)]
         self.poll_updater(&ctx);
         self.sync_peer();
         self.handle_close(&ctx);
@@ -1414,6 +1447,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self) {
+        #[cfg(windows)]
         self.updater.cancel();
         self.measurer.abort();
         if !self.queue.shutdown(Duration::from_secs(5)) {
@@ -1431,6 +1465,7 @@ fn legacy_device(s: &dyn eframe::Storage) -> Option<String> {
 }
 
 /// The drive letters in use, one bit each (cheap to ask).
+#[cfg(windows)]
 fn drive_mask() -> u32 {
     // SAFETY: no arguments.
     unsafe { windows_sys::Win32::Storage::FileSystem::GetLogicalDrives() }
@@ -1592,15 +1627,22 @@ mod tests {
         NodePath { path: path.into(), name: path.rsplit(['\\', '/']).next().unwrap_or("").into(), is_dir }
     }
 
+    fn local_np(path: &str, is_dir: bool) -> NodePath {
+        let root = if cfg!(windows) { r"C:\" } else { "/" };
+        let path = Path::new(root).join(path.replace('/', std::path::MAIN_SEPARATOR_STR));
+        np(path.to_str().unwrap(), is_dir)
+    }
+
     #[test]
     fn push_and_pull_plan_one_job_per_item_and_skip_roots() {
         let peer = Peer { host: "100.64.0.2".into(), label: "HOME-NAS".into() };
-        let items = [np(r"C:\Users\me\Desktop\backup", true), np(r"C:\Users\me\메모.txt", false), np(r"C:\", true)];
+        let items =
+            [local_np("Users/me/Desktop/backup", true), local_np("Users/me/메모.txt", false), local_np("", true)];
         let jobs = plan_jobs(Direction::Push, &items, "backup/2026", &peer);
         assert_eq!(jobs.len(), 2, "the drive root is not sent");
         assert_eq!(jobs[0].dir, Direction::Push);
-        assert_eq!(jobs[0].local, PathBuf::from(r"C:\Users\me\Desktop\backup"));
-        assert_eq!(jobs[1].local, PathBuf::from(r"C:\Users\me\메모.txt"));
+        assert_eq!(jobs[0].local, PathBuf::from(&items[0].path));
+        assert_eq!(jobs[1].local, PathBuf::from(&items[1].path));
         assert!(jobs.iter().all(|j| j.remote == "backup/2026" && j.host == "100.64.0.2" && j.host_label == "HOME-NAS"));
 
         let pulls = plan_jobs(Direction::Pull, &[np("", true), np("backup/2026/사진", true)], r"D:\받은 파일", &peer);
@@ -1615,16 +1657,15 @@ mod tests {
     fn plan_drops_items_whose_folder_is_also_chosen() {
         let peer = Peer { host: "100.64.0.2".into(), label: "HOME-NAS".into() };
         let items = [
-            np(r"C:\d\backup", true),
-            np(r"C:\d\backup\2026", true),
-            np(r"C:\d\backup\2026\a.txt", false),
-            np(r"C:\d\backup-old", true),
-            np(r"C:\d\backup.txt", false),
+            local_np("d/backup", true),
+            local_np("d/backup/2026", true),
+            local_np("d/backup/2026/a.txt", false),
+            local_np("d/backup-old", true),
+            local_np("d/backup.txt", false),
         ];
         let jobs = plan_jobs(Direction::Push, &items, "", &peer);
         let local: Vec<PathBuf> = jobs.iter().map(|j| j.local.clone()).collect();
-        let want = [r"C:\d\backup", r"C:\d\backup-old", r"C:\d\backup.txt"];
-        assert_eq!(local, want.map(PathBuf::from));
+        assert_eq!(local, [0, 3, 4].map(|i| PathBuf::from(&items[i].path)));
 
         let items = [np("a", true), np("a/b", true), np("a/b/c.txt", false), np("ab", true), np("x/a", true)];
         let jobs = plan_jobs(Direction::Pull, &items, r"D:\in", &peer);
@@ -1638,9 +1679,9 @@ mod tests {
     #[test]
     fn plan_with_many_items_drops_the_ones_inside_chosen_folders() {
         let peer = Peer { host: "100.64.0.2".into(), label: "HOME-NAS".into() };
-        let mut items: Vec<NodePath> = (0..2000).map(|i| np(&format!(r"C:\d\f{i}"), true)).collect();
-        items.extend((0..20_000).map(|i| np(&format!(r"C:\d\f{}\sub\{i}.txt", i % 2000), false)));
-        items.extend((0..1000).map(|i| np(&format!(r"C:\e\{i}.txt"), false)));
+        let mut items: Vec<NodePath> = (0..2000).map(|i| local_np(&format!("d/f{i}"), true)).collect();
+        items.extend((0..20_000).map(|i| local_np(&format!("d/f{}/sub/{i}.txt", i % 2000), false)));
+        items.extend((0..1000).map(|i| local_np(&format!("e/{i}.txt"), false)));
         let start = Instant::now();
         let jobs = plan_jobs(Direction::Push, &items, "", &peer);
         assert_eq!(jobs.len(), 3000, "the folders and the files outside them");

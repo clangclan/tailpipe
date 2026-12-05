@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, macos-support]
   pull_request:
 
 env:
@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest]
+        os: [windows-latest, ubuntu-latest, macos-latest, macos-15-intel]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -39,3 +39,25 @@ jobs:
           path: |
             target/release/tailpipe.exe
             target/release/tailpipe-cli.exe
+
+  macos-app:
+    needs: test
+    strategy:
+      matrix:
+        include:
+          - os: macos-latest
+            arch: arm64
+          - os: macos-15-intel
+            arch: x86_64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: sh tools/build-macos.sh
+      - run: codesign --verify --deep --strict target/macos/Tailpipe.app
+      - run: ditto -c -k --keepParent target/macos/Tailpipe.app target/macos/Tailpipe.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tailpipe-macos-${{ matrix.arch }}
+          path: target/macos/Tailpipe.zip

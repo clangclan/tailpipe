@@ -1,6 +1,6 @@
 //! More GUI transfer-queue checks against a real server on 127.0.0.1: failures versus
 //! cancels, batches answering the same-name question once, and BUSY retries.
-#![cfg(windows)]
+#![cfg(any(windows, target_os = "macos"))]
 
 use std::path::Path;
 use std::time::{Duration, Instant};

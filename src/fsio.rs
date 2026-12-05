@@ -217,37 +217,39 @@ pub fn publish_new_file(src: &Path, dst: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        {
-            use std::{ffi::CString, os::unix::ffi::OsStrExt};
-            let from = CString::new(src.as_os_str().as_bytes())?;
-            let to = CString::new(dst.as_os_str().as_bytes())?;
-            // SAFETY: both paths are NUL terminated and remain valid during the call.
-            #[cfg(target_os = "linux")]
-            let result = unsafe {
-                libc::syscall(
-                    libc::SYS_renameat2,
-                    libc::AT_FDCWD,
-                    from.as_ptr(),
-                    libc::AT_FDCWD,
-                    to.as_ptr(),
-                    libc::RENAME_NOREPLACE,
-                )
-            };
-            #[cfg(target_os = "macos")]
-            let result = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) };
-            if result == 0 {
-                return Ok(());
-            }
-            let err = io::Error::last_os_error();
-            if !matches!(err.raw_os_error(), Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)) {
-                return Err(err);
-            }
+        match rename_noreplace(src, dst) {
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)) => {}
+            result => return result,
         }
         // Older filesystems can still publish exclusively if they implement hard links.
         std::fs::hard_link(src, dst)?;
         let _ = std::fs::remove_file(src);
         Ok(())
     }
+}
+
+/// Rename a file or directory atomically, with no fallback that could split the operation.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn rename_noreplace(src: &Path, dst: &Path) -> io::Result<()> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    let from = CString::new(src.as_os_str().as_bytes())?;
+    let to = CString::new(dst.as_os_str().as_bytes())?;
+    // SAFETY: both paths are NUL terminated and remain valid during the call.
+    #[cfg(target_os = "linux")]
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    // SAFETY: both paths are NUL terminated and remain valid during the call.
+    #[cfg(target_os = "macos")]
+    let result = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) };
+    if result == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
 }
 
 #[cfg(windows)]

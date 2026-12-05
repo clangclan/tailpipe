@@ -62,7 +62,9 @@ windows-sys = { version = "0.59", features = [
 ] }
 mslnk = "0.1"
 winreg = "0.56"
-# GUI (Windows only for now). egui 0.36: the newest egui that egui-phosphor 0.14 supports.
+
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+# egui 0.36 is the newest version supported by egui-phosphor 0.14.
 eframe = { version = "0.36", default-features = false, features = ["wgpu", "persistence", "default_fonts", "accesskit"] }
 egui-phosphor = "0.14"
 rfd = "0.18"
@@ -70,11 +72,14 @@ rfd = "0.18"
 [build-dependencies]
 winresource = "0.1"
 
-[target."cfg(windows)".dev-dependencies]
+[target.'cfg(any(windows, target_os = "macos"))'.dev-dependencies]
 egui_kittest = { version = "0.36", features = ["wgpu", "snapshot", "eframe"] }
 
 [target."cfg(unix)".dependencies]
 libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+unicode-normalization = "0.1.25"
 
 # Tests move hundreds of MiB through zstd/xxh3; keep dependencies optimized in debug builds.
 [profile.dev.package."*"]

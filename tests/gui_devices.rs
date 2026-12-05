@@ -1,5 +1,5 @@
 //! The window's device choice, file dialogs, listings and drops, driven without a real network.
-#![cfg(windows)]
+#![cfg(any(windows, target_os = "macos"))]
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -273,7 +273,7 @@ fn an_unreadable_config_is_shown_and_blocks_connecting() {
     let _ = h.get_by_label("설정 파일을 읽지 못해 다른 기기에 연결할 수 없습니다");
 }
 
-/// A file dragged in from Windows Explorer.
+/// A file dragged in from the operating system.
 #[derive(Debug)]
 struct Dropped(PathBuf);
 
@@ -298,7 +298,8 @@ fn drop_file(h: &mut Harness<'static, App>, path: PathBuf) {
 #[test]
 fn dropping_a_drive_says_it_cannot_be_sent() {
     let mut h = harness(|a| a.select_device("n-a"));
-    drop_file(&mut h, PathBuf::from(r"C:\"));
+    let root = if cfg!(windows) { r"C:\" } else { "/" };
+    drop_file(&mut h, PathBuf::from(root));
     assert_eq!(h.state().notice(), Some(ROOT_NOTICE));
     assert!(h.state().jobs().is_empty());
     let _ = h.get_by_label(ROOT_NOTICE);

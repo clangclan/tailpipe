@@ -34,6 +34,8 @@ impl SourceEntry {
 pub struct Enumeration {
     pub entries: Vec<SourceEntry>,
     pub warnings: Vec<String>,
+    #[cfg(target_os = "macos")]
+    source_base: Option<PathBuf>,
 }
 
 impl Enumeration {
@@ -43,41 +45,126 @@ impl Enumeration {
     pub fn file_count(&self) -> usize {
         self.entries.iter().filter(|e| !e.is_dir()).count()
     }
+
+    /// Apply the already validated manifest names to a locally initiated push.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn rename_originals(mut self, abort: &crate::abort::Abort) -> Result<Self> {
+        use crate::fsio::rename_noreplace;
+        use std::os::unix::fs::MetadataExt;
+
+        let Some(base) = &self.source_base else { return Ok(self) };
+        let mut moved = Vec::new();
+        let rename = (|| -> Result<()> {
+            // The manifest is in pre-order, so this visits a folder after its children.
+            for entry in self.entries.iter().rev() {
+                if abort.is_set() {
+                    return Err(abort.err());
+                }
+                let name = entry.rel.rsplit('/').next().expect("nonempty manifest entry");
+                let from = &entry.abs;
+                if from.file_name() == Some(std::ffi::OsStr::new(name)) {
+                    continue;
+                }
+                let to = from.with_file_name(name);
+                let metadata =
+                    std::fs::symlink_metadata(from).with_context(|| format!("inspect {}", from.display()))?;
+                anyhow::ensure!(
+                    (entry.is_dir() && metadata.is_dir())
+                        || (metadata.is_file()
+                            && !entry.is_dir()
+                            && metadata.len() == entry.size
+                            && mtime_ns(&metadata) == entry.mtime_ns),
+                    "source changed before name normalization: {}",
+                    from.display()
+                );
+                rename_noreplace(from, &to)
+                    .with_context(|| format!("rename {} to {}", from.display(), to.display()))?;
+                moved.push((from.clone(), to.clone(), metadata.dev(), metadata.ino()));
+                anyhow::ensure!(
+                    to.canonicalize()?.file_name() == to.file_name(),
+                    "the source filesystem could not store the NFC name {}",
+                    to.display()
+                );
+            }
+            Ok(())
+        })();
+        if let Err(mut error) = rename {
+            for (from, to, dev, ino) in moved.into_iter().rev() {
+                let same_file = std::fs::symlink_metadata(&to).is_ok_and(|m| m.dev() == dev && m.ino() == ino);
+                if same_file {
+                    if let Err(rollback) = rename_noreplace(&to, &from) {
+                        error = error.context(format!("could not restore {}: {rollback}", from.display()));
+                    }
+                } else {
+                    error = error.context(format!("could not restore {} after its identity changed", from.display()));
+                }
+            }
+            return Err(error);
+        }
+        if !moved.is_empty() {
+            for entry in &mut self.entries {
+                entry.abs = crate::pathutil::join_rel(base, &entry.rel);
+            }
+        }
+        Ok(self)
+    }
 }
 
 /// Enumerate `src` (a file or a directory). With `contents_only`, a directory's children
 /// are listed at the top level; otherwise the directory itself is the top-level entry.
 /// Symbolic links and junctions are skipped (with a warning), never followed.
 pub fn enumerate(src: &Path, contents_only: bool) -> Result<Enumeration> {
+    #[cfg(target_os = "macos")]
+    let rename_source = !std::fs::symlink_metadata(src).is_ok_and(|md| md.is_symlink());
     let src = crate::pathutil::canonical(src)?;
     let md = std::fs::metadata(&src).with_context(|| format!("stat {}", src.display()))?;
     let mut out = Enumeration::default();
+    #[cfg(target_os = "macos")]
+    if rename_source {
+        let base = if md.is_file() || !contents_only { src.parent().unwrap_or(&src) } else { &src };
+        out.source_base = Some(base.to_path_buf());
+    }
     if md.is_file() {
         let name = file_name_utf8(&src)?;
-        out.entries.push(file_entry(name, src.clone(), &md));
-        return Ok(out);
-    }
-    if !md.is_dir() {
+        out.entries.push(file_entry(name, src, &md));
+    } else if md.is_dir() {
+        let mut base_rel = String::new();
+        if !contents_only && src.file_name().is_some() {
+            base_rel = file_name_utf8(&src)?;
+            out.entries.push(dir_entry(base_rel.clone(), src.clone(), &md));
+        }
+        let root_idx = (!base_rel.is_empty()).then_some(0);
+        walk(&src, &base_rel, root_idx, &mut out)
+            .with_context(|| format!("cannot list {}", crate::pathutil::display(&src)))?;
+    } else {
         bail!("{} is neither a file nor a directory", src.display());
     }
-    let base_rel = if contents_only {
-        String::new()
-    } else {
-        match src.file_name() {
-            // A drive root (`D:\`) has no name: send its contents.
-            None => String::new(),
-            Some(_) => {
-                let name = file_name_utf8(&src)?;
-                out.entries.push(dir_entry(name.clone(), src.clone(), &md));
-                name
+    #[cfg(target_os = "macos")]
+    normalize_wire_paths(&mut out.entries)?;
+    Ok(out)
+}
+
+/// Compose the names the receiver will create and reject aliases before any rename.
+#[cfg(target_os = "macos")]
+fn normalize_wire_paths(entries: &mut [SourceEntry]) -> Result<()> {
+    use unicode_normalization::{UnicodeNormalization, is_nfc};
+
+    let mut changed = false;
+    for entry in entries.iter_mut() {
+        if !is_nfc(&entry.rel) {
+            entry.rel = entry.rel.nfc().collect();
+            changed = true;
+        }
+    }
+    if changed {
+        let mut paths = std::collections::HashSet::with_capacity(entries.len());
+        for entry in entries {
+            if !paths.insert(entry.rel.as_str()) {
+                bail!("multiple source items have the same name after Unicode normalization: `{}`", entry.rel);
             }
         }
-    };
-    let root_idx = (!base_rel.is_empty()).then_some(0);
-    if let Err(e) = walk(&src, &base_rel, root_idx, &mut out) {
-        bail!("cannot list {}: {e}", crate::pathutil::display(&src));
     }
-    Ok(out)
+    Ok(())
 }
 
 fn file_name_utf8(p: &Path) -> Result<String> {
@@ -199,5 +286,43 @@ mod tests {
         assert_eq!(e.entries.len(), 1);
         assert_eq!(e.entries[0].rel, "a.txt");
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn normalization_rejects_source_folders_that_would_merge() {
+        let mut entries = ["한글", "\u{1112}\u{1161}\u{11ab}\u{1100}\u{1173}\u{11af}"].map(|rel| SourceEntry {
+            rel: rel.into(),
+            abs: Path::new("/source").join(rel),
+            size: 0,
+            mtime_ns: 0,
+            attr: attr::DIR,
+            unreadable: None,
+        });
+        let err = normalize_wire_paths(&mut entries).unwrap_err();
+        assert!(err.to_string().contains("after Unicode normalization: `한글`"), "{err}");
+        assert_ne!(entries[0].abs, entries[1].abs);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_partial_rename_restores_the_earlier_names() {
+        use unicode_normalization::UnicodeNormalization;
+
+        let tag = hex::encode(crate::auth::random_bytes::<8>());
+        let root = std::env::temp_dir().join(format!("tailpipe-nfc-rollback-{tag}"));
+        std::fs::create_dir(&root).unwrap();
+        let first: String = "a-한글.txt".nfd().collect();
+        let second: String = "z-한글.txt".nfd().collect();
+        std::fs::write(root.join(&first), b"first").unwrap();
+        std::fs::write(root.join(&second), b"second").unwrap();
+        let source = enumerate(&root, true).unwrap();
+        std::fs::remove_file(root.join(first)).unwrap();
+
+        assert!(source.rename_originals(&crate::abort::Abort::new()).is_err());
+        let names: Vec<_> = std::fs::read_dir(&root).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+        assert_eq!(names, [std::ffi::OsString::from(&second)]);
+        assert_eq!(std::fs::read(root.join(second)).unwrap(), b"second");
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

@@ -1,4 +1,4 @@
-//! `tailpipe.exe`: the window, plus the entry points Windows and the installer call
+//! The desktop window, plus the entry points Windows and the installer call
 //! (`service-run --config <toml>` for the service, `admin …` for elevated setup steps).
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
@@ -38,8 +38,27 @@ fn main() {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 fn main() {
-    eprintln!("The Tailpipe GUI is Windows-only for now; use tailpipe-cli.");
+    use clap::Parser;
+    use std::path::PathBuf;
+
+    #[derive(Parser)]
+    #[command(version)]
+    struct Args {
+        /// Path to tailpipe.toml.
+        #[arg(long)]
+        config: Option<PathBuf>,
+    }
+
+    if let Err(e) = tailpipe::gui::run(Args::parse().config) {
+        eprintln!("창을 열 수 없습니다.\n\n{e:#}");
+        std::process::exit(1);
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn main() {
+    eprintln!("The Tailpipe GUI is available on Windows and macOS; use tailpipe-cli.");
     std::process::exit(1);
 }

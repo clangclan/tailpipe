@@ -12,28 +12,36 @@ pub mod paint;
 pub mod queue;
 pub mod queue_panel;
 pub mod settings;
+#[cfg(windows)]
 pub mod setup;
 pub mod side_by_side;
 pub mod source;
 pub mod status_window;
 pub mod theme;
 pub mod tree;
+#[cfg(windows)]
 pub mod updater;
 
 use std::path::{Path, PathBuf};
 
-use eframe::egui::{self, ViewportCommand};
+use eframe::egui;
+#[cfg(windows)]
+use eframe::egui::ViewportCommand;
 
 use app::App;
+#[cfg(windows)]
 use setup::{Next, Prefill, SetupScreen, Startup};
 
 const MAIN_SIZE: [f32; 2] = [1180.0, 760.0];
 const MAIN_MIN: [f32; 2] = [900.0, 560.0];
+#[cfg(windows)]
 const SETUP_SIZE: [f32; 2] = [720.0, 720.0];
+#[cfg(windows)]
 const SETUP_MIN: [f32; 2] = [560.0, 480.0];
 
 /// Decide how this start goes (see [`setup::decide_startup`]), then open the window, or
 /// start the installed copy and return.
+#[cfg(windows)]
 pub fn run(cli_config: Option<PathBuf>) -> anyhow::Result<()> {
     let exe = std::env::current_exe()?;
     let cli = cli_config.or_else(|| std::env::var_os(crate::config::ENV_VAR).map(PathBuf::from));
@@ -70,6 +78,36 @@ pub fn run(cli_config: Option<PathBuf>) -> anyhow::Result<()> {
     } else {
         egui::ViewportBuilder::default().with_title("Tailpipe").with_inner_size(MAIN_SIZE).with_min_inner_size(MAIN_MIN)
     };
+    run_window(viewport, Box::new(move |cc| Ok(Box::new(Root::new(cc, startup, exe)))))
+}
+
+#[cfg(target_os = "macos")]
+pub fn run(cli_config: Option<PathBuf>) -> anyhow::Result<()> {
+    let config = crate::config::resolve_path(cli_config.as_deref());
+    let log = macos_log_path(&config);
+    let _ = crate::logger::init(log::LevelFilter::Info, true, Some(&log));
+    let viewport = egui::ViewportBuilder::default()
+        .with_title("Tailpipe")
+        .with_inner_size(MAIN_SIZE)
+        .with_min_inner_size(MAIN_MIN);
+    run_window(
+        viewport,
+        Box::new(move |cc| {
+            let mut app = App::new(cc, config);
+            if app.config_error().is_some() {
+                app.open_settings(false);
+            }
+            Ok(Box::new(app))
+        }),
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn macos_log_path(config: &Path) -> PathBuf {
+    config.with_extension("gui.log")
+}
+
+fn run_window(viewport: egui::ViewportBuilder, create: eframe::AppCreator<'_>) -> anyhow::Result<()> {
     let viewport = match window_icon() {
         Ok(icon) => viewport.with_icon(icon),
         Err(e) => {
@@ -78,12 +116,12 @@ pub fn run(cli_config: Option<PathBuf>) -> anyhow::Result<()> {
         }
     };
     let options = eframe::NativeOptions { renderer: eframe::Renderer::Wgpu, viewport, ..Default::default() };
-    eframe::run_native("Tailpipe", options, Box::new(move |cc| Ok(Box::new(Root::new(cc, startup, exe)))))
-        .map_err(|e| anyhow::anyhow!("{e}"))
+    eframe::run_native("Tailpipe", options, create).map_err(|e| anyhow::anyhow!("{e}"))
 }
 
 /// The window's log file: beside the config when portable, else
 /// `%LOCALAPPDATA%\Tailpipe\tailpipe-gui.log`. `None` when this start only hands over.
+#[cfg(windows)]
 fn log_path(startup: &Startup, local_app_data: Option<&Path>) -> Option<PathBuf> {
     const NAME: &str = "tailpipe-gui.log";
     match startup {
@@ -100,10 +138,12 @@ pub fn window_icon() -> Result<egui::IconData, String> {
 
 /// Whether this window is the installed copy (installed config, installed exe), the only one
 /// that looks for updates.
+#[cfg(windows)]
 fn installed_copy(config: &Path, exe: &Path, installed_config: &Path, installed_exe: &Path) -> bool {
     setup::same_path(config, installed_config) && setup::same_path(exe, installed_exe)
 }
 
+#[cfg(windows)]
 enum Screen {
     Setup(Box<SetupScreen>),
     Main(Box<App>),
@@ -112,10 +152,12 @@ enum Screen {
 }
 
 /// The window: the setup screen until it leads to the main window.
+#[cfg(windows)]
 pub struct Root {
     screen: Screen,
 }
 
+#[cfg(windows)]
 impl Root {
     /// `exe` is this program, which the setup screen runs elevated to install.
     pub fn new(cc: &eframe::CreationContext<'_>, startup: Startup, exe: PathBuf) -> Root {
@@ -147,6 +189,7 @@ impl Root {
     }
 }
 
+#[cfg(windows)]
 impl eframe::App for Root {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let next = match &mut self.screen {
@@ -182,8 +225,10 @@ impl eframe::App for Root {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
     use super::*;
 
+    #[cfg(windows)]
     #[test]
     fn gui_log_goes_beside_a_portable_config_or_to_local_app_data() {
         let lad = Path::new(r"C:\Users\me\AppData\Local");
@@ -196,6 +241,7 @@ mod tests {
         assert_eq!(log_path(&Startup::LaunchInstalled(PathBuf::from("x.exe")), Some(lad)), None);
     }
 
+    #[cfg(windows)]
     #[test]
     fn only_the_installed_copy_checks_for_updates() {
         let cfg = Path::new(r"C:\ProgramData\Tailpipe\tailpipe.toml");

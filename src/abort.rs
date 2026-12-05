@@ -198,8 +198,8 @@ mod tests {
         let ab = Abort::new();
         ab.register(Slot::Data(0), &near);
         ab.deregister(Slot::Data(0));
-        crate::net::reset(near);
         far.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        crate::net::reset(near);
         let e = far.read(&mut [0u8; 4]).unwrap_err();
         assert_eq!(e.kind(), std::io::ErrorKind::ConnectionReset, "{e}");
     }

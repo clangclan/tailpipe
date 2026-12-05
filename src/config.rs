@@ -361,9 +361,16 @@ fn pick(
     exists(&program_data).then_some(program_data)
 }
 
-/// Like [`find`], falling back to `tailpipe.toml` next to the executable (where `init` writes).
+/// Like [`find`], with a writable default for a new config.
 pub fn resolve_path(cli: Option<&Path>) -> PathBuf {
-    find(cli).unwrap_or_else(|| exe_dir().map(|d| d.join(FILE_NAME)).unwrap_or_else(|| PathBuf::from(FILE_NAME)))
+    #[cfg(target_os = "macos")]
+    {
+        find(cli).unwrap_or_else(program_data_path)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        find(cli).unwrap_or_else(|| exe_dir().map(|d| d.join(FILE_NAME)).unwrap_or_else(|| PathBuf::from(FILE_NAME)))
+    }
 }
 
 /// `tailpipe.log` in the config file's folder (used when `log.file` is empty).

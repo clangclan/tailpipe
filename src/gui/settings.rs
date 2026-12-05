@@ -1,11 +1,16 @@
 //! The settings panel, and the form pieces the setup screen shares with it.
 
+#[cfg(windows)]
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+#[cfg(windows)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, TryRecvError, bounded};
-use eframe::egui::{self, Align, Id, Layout, Margin, Response, RichText, Stroke, Ui, ViewportCommand, vec2};
+#[cfg(windows)]
+use eframe::egui::ViewportCommand;
+use eframe::egui::{self, Align, Id, Layout, Margin, Response, RichText, Stroke, Ui, vec2};
 use egui_phosphor::regular as icon;
 
 use super::app::App;
@@ -13,12 +18,15 @@ use super::devices_panel::Choice;
 use super::fmt;
 use super::measure::RowState;
 use super::paint;
-use super::setup::{BAD_KEY, NO_FOLDER, psk_valid};
 use super::theme::Palette;
 use crate::bench::DirResult;
-use crate::config::Config;
+use crate::config::{Config, psk_valid};
+#[cfg(windows)]
 use crate::install::{AdminResult, result_path};
 use crate::tune::{Profile, host_key};
+
+pub(super) const BAD_KEY: &str = "연결 키는 32자리 이상, 짝수 자리의 16진수입니다.";
+pub(super) const NO_FOLDER: &str = "공유할 폴더를 고르세요.";
 
 /// State of the Windows service that shares this PC's folder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,12 +38,16 @@ pub enum SvcState {
 
 /// Ask Windows about the Tailpipe service.
 pub fn probe_service() -> SvcState {
+    #[cfg(windows)]
     use windows_service::service::ServiceState;
+    #[cfg(windows)]
     match crate::service::query(crate::service::SERVICE_NAME) {
         Some(ServiceState::Running) => SvcState::Running,
         Some(_) => SvcState::Stopped,
         None => SvcState::Missing,
     }
+    #[cfg(target_os = "macos")]
+    SvcState::Missing
 }
 
 /// A folder dialog on its own thread (the dialog blocks until it closes).
@@ -121,6 +133,7 @@ pub fn key_input(ui: &mut Ui, pal: &Palette, id: Id, text: &mut String, show: &m
 
 /// A new file name for an `admin` command in this user's temp folder, with a random part so
 /// that it cannot be guessed ahead.
+#[cfg(windows)]
 pub fn temp_file(stem: &str, ext: &str) -> PathBuf {
     let tag = hex::encode(crate::auth::random_bytes::<12>());
     std::env::temp_dir().join(format!("tailpipe-{stem}-{tag}.{ext}"))
@@ -128,6 +141,7 @@ pub fn temp_file(stem: &str, ext: &str) -> PathBuf {
 
 /// Write `data` to a new [`temp_file`] (never one that already exists). The elevated command
 /// deletes it as soon as it has read it; [`run_admin`] removes it too.
+#[cfg(windows)]
 pub fn write_temp(stem: &str, ext: &str, data: &[u8]) -> Result<PathBuf, String> {
     use std::io::Write;
     let file = temp_file(stem, ext);
@@ -152,6 +166,7 @@ pub fn key_lines(key: &str) -> String {
 
 /// Run `exe admin …` as administrator (one UAC prompt), wait, and read the result it leaves
 /// next to `input`. Both files are removed. `Ok` carries the notes for the user.
+#[cfg(windows)]
 pub fn run_admin(exe: &Path, args: Vec<OsString>, input: &Path) -> Result<Vec<String>, String> {
     let res = crate::elevate::run_as_admin(exe, &args);
     let out = result_path(input);
@@ -181,6 +196,7 @@ pub struct ShareForm {
     pub allow_pull: bool,
 }
 
+#[cfg(windows)]
 impl ShareForm {
     /// The shared folder, if one is chosen.
     pub fn to_share(&self) -> Option<crate::install::Share> {
@@ -203,7 +219,11 @@ pub enum Mode {
 impl Mode {
     /// `Installed` for the machine-wide config, `Portable` for any other file.
     pub fn of(config_path: &std::path::Path) -> Mode {
-        if config_path == crate::config::program_data_path() { Mode::Installed } else { Mode::Portable }
+        if cfg!(windows) && config_path == crate::config::program_data_path() {
+            Mode::Installed
+        } else {
+            Mode::Portable
+        }
     }
 }
 
@@ -256,7 +276,7 @@ impl SettingsForm {
         if !psk_valid(&self.psk) {
             return Err(BAD_KEY);
         }
-        if self.share.on && self.share.to_share().is_none() {
+        if self.share.on && self.share.root.trim().is_empty() {
             return Err(NO_FOLDER);
         }
         Ok(())
@@ -267,6 +287,7 @@ impl SettingsForm {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Confirm {
     NewKey,
+    #[cfg(windows)]
     Remove,
 }
 
@@ -276,6 +297,7 @@ enum Act {
     Close,
     Apply,
     OpenLog,
+    #[cfg(windows)]
     Remove,
     /// Measure the device with this host.
     Measure(String),
@@ -383,6 +405,33 @@ impl SettingsPanel {
         self.applying.is_some()
     }
 
+    #[cfg(windows)]
+    fn apply_installed_settings(&mut self, new: Config, text: String, wake: std::sync::Arc<dyn Fn() + Send + Sync>) {
+        let share = if self.form.share.on { "1" } else { "0" };
+        let (tx, rx) = bounded(1);
+        let spawned = std::thread::Builder::new().name("apply-settings".into()).spawn(move || {
+            let res = (|| {
+                let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+                let file = write_temp("settings", "toml", text.as_bytes())?;
+                let args: Vec<OsString> = vec![
+                    "admin".into(),
+                    "apply-config".into(),
+                    "--file".into(),
+                    file.clone().into(),
+                    "--share".into(),
+                    share.into(),
+                ];
+                run_admin(&exe, args, &file)
+            })();
+            let _ = tx.send(res);
+            wake();
+        });
+        match spawned {
+            Ok(_) => self.applying = Some((rx, new)),
+            Err(e) => self.msg = Some((false, format!("적용을 시작하지 못했습니다: {e}"))),
+        }
+    }
+
     fn show(&mut self, ui: &mut Ui, pal: &Palette, info: &Info) -> Option<Act> {
         let mut act = None;
         egui::Sides::new().height(30.0).show(
@@ -414,7 +463,9 @@ impl SettingsPanel {
                             self.advanced_section(ui, pal);
                             ui.add_space(14.0);
                         }
-                        self.info_section(ui, pal, info, &mut act);
+                        self.info_section(ui, pal, info);
+                        #[cfg(windows)]
+                        self.remove_section(ui, pal, info, &mut act);
                     });
                 });
             });
@@ -491,6 +542,7 @@ impl SettingsPanel {
         paint::help(ui, pal, "같은 키를 쓰는 PC끼리만 파일을 주고받을 수 있습니다.");
     }
 
+    #[cfg(windows)]
     fn share_section(&mut self, ui: &mut Ui, pal: &Palette, info: &Info, act: &mut Option<Act>) {
         let portable = info.mode == Mode::Portable;
         egui::Sides::new().height(26.0).show(
@@ -520,6 +572,16 @@ impl SettingsPanel {
         } else {
             paint::help(ui, pal, "켜면 다른 PC가 이 PC의 폴더와 파일을 주고받을 수 있습니다.");
         }
+        if ui.button(format!("{} 로그 열기", icon::FILE_TEXT)).clicked() {
+            *act = Some(Act::OpenLog);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn share_section(&mut self, ui: &mut Ui, pal: &Palette, _info: &Info, act: &mut Option<Act>) {
+        paint::section(ui, pal, "이 Mac 공유");
+        share_fields(ui, pal, Id::new("settings-share-root"), &mut self.form.share, &mut self.picker);
+        paint::help(ui, pal, "공유할 폴더를 고르고 적용한 뒤 터미널에서 tailpipe-cli serve를 실행하세요.");
         if ui.button(format!("{} 로그 열기", icon::FILE_TEXT)).clicked() {
             *act = Some(Act::OpenLog);
         }
@@ -634,7 +696,7 @@ impl SettingsPanel {
         paint::help(ui, pal, "보통은 기본값이 가장 빠릅니다. 압축 수준을 높이면 CPU를 더 씁니다.");
     }
 
-    fn info_section(&mut self, ui: &mut Ui, pal: &Palette, info: &Info, act: &mut Option<Act>) {
+    fn info_section(&mut self, ui: &mut Ui, pal: &Palette, info: &Info) {
         paint::section(ui, pal, "정보");
         let row = |ui: &mut Ui, key: &str, value: &str| {
             ui.label(RichText::new(key).size(12.5).color(pal.muted));
@@ -643,6 +705,10 @@ impl SettingsPanel {
         row(ui, "버전", env!("CARGO_PKG_VERSION"));
         row(ui, "설정 파일", &info.config.display().to_string());
         row(ui, "로그 파일", &info.log.display().to_string());
+    }
+
+    #[cfg(windows)]
+    fn remove_section(&mut self, ui: &mut Ui, pal: &Palette, info: &Info, act: &mut Option<Act>) {
         if info.mode == Mode::Installed {
             ui.add_space(6.0);
             if ui.button("제거…").clicked() {
@@ -767,7 +833,7 @@ impl App {
 
     fn apply_settings(&mut self) {
         let base = self.cfg_now();
-        let (mode, path, wake) = (self.mode, self.config_path.clone(), self.wake.clone());
+        let path = self.config_path.clone();
         let Some(s) = self.settings.as_mut() else { return };
         let new = s.form.apply_to(&base);
         let text = match toml::to_string_pretty(&new) {
@@ -778,44 +844,26 @@ impl App {
             }
         };
         s.msg = None;
-        if mode == Mode::Portable {
-            match crate::config::write_atomic(&path, text.as_bytes()) {
-                Ok(()) => self.settings_applied(new, &[]),
-                Err(e) => s.msg = Some((false, format!("{}에 쓰지 못했습니다: {e:#}", path.display()))),
-            }
+        #[cfg(windows)]
+        if self.mode == Mode::Installed {
+            s.apply_installed_settings(new, text, self.wake.clone());
             return;
         }
-        let share = if s.form.share.on { "1" } else { "0" };
-        let (tx, rx) = bounded(1);
-        let spawned = std::thread::Builder::new().name("apply-settings".into()).spawn(move || {
-            let res = (|| {
-                let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-                let file = write_temp("settings", "toml", text.as_bytes())?;
-                let args: Vec<OsString> = vec![
-                    "admin".into(),
-                    "apply-config".into(),
-                    "--file".into(),
-                    file.clone().into(),
-                    "--share".into(),
-                    share.into(),
-                ];
-                run_admin(&exe, args, &file)
-            })();
-            let _ = tx.send(res);
-            wake();
-        });
-        match spawned {
-            Ok(_) => s.applying = Some((rx, new)),
-            Err(e) => s.msg = Some((false, format!("적용을 시작하지 못했습니다: {e}"))),
+        match crate::config::write_atomic(&path, text.as_bytes()) {
+            Ok(()) => self.settings_applied(new, &[]),
+            Err(e) => s.msg = Some((false, format!("{}에 쓰지 못했습니다: {e:#}", path.display()))),
         }
     }
 
     pub(super) fn settings_panel(&mut self, ui: &mut Ui, pal: &Palette) {
-        let cfg = self.cfg_now();
+        #[cfg(windows)]
+        let log = crate::config::log_path(&self.cfg_now(), &self.config_path);
+        #[cfg(target_os = "macos")]
+        let log = super::macos_log_path(&self.config_path);
         let info = Info {
             mode: self.mode,
             config: self.config_path.clone(),
-            log: crate::config::log_path(&cfg, &self.config_path),
+            log,
             devices: self.auto_rows(),
             queue_busy: self.transfers_busy(),
             measuring: self.measurer.busy(),
@@ -841,12 +889,14 @@ impl App {
                 let msg = if !info.log.is_file() {
                     Some("아직 로그 파일이 없습니다.".to_string())
                 } else {
-                    std::process::Command::new("explorer").arg(&info.log).spawn().err().map(|e| format!("{e}"))
+                    let cmd = if cfg!(windows) { "explorer" } else { "/usr/bin/open" };
+                    std::process::Command::new(cmd).arg(&info.log).spawn().err().map(|e| format!("{e}"))
                 };
                 if let (Some(m), Some(s)) = (msg, self.settings.as_mut()) {
                     s.msg = Some((false, m));
                 }
             }
+            #[cfg(windows)]
             Some(Act::Remove) => self.uninstall(ui.ctx()),
             Some(Act::Measure(host)) => self.start_measure(host),
             None => {}
@@ -923,6 +973,7 @@ impl App {
         self.measurer.set_error(host, e.to_string());
     }
 
+    #[cfg(windows)]
     /// Start the installed uninstaller and close the window, which runs from the folder it removes.
     fn uninstall(&mut self, ctx: &egui::Context) {
         let res = if self.queue.busy() {
@@ -976,7 +1027,8 @@ mod tests {
 
     #[test]
     fn mode_follows_the_config_location() {
-        assert_eq!(Mode::of(&program_data_path()), Mode::Installed);
+        let expected = if cfg!(windows) { Mode::Installed } else { Mode::Portable };
+        assert_eq!(Mode::of(&program_data_path()), expected);
         assert_eq!(Mode::of(std::path::Path::new(r"C:\Users\me\Downloads\tailpipe.toml")), Mode::Portable);
     }
 
@@ -1009,6 +1061,7 @@ mod tests {
         assert_eq!(key_lines(&format!(" {} ", "c".repeat(70))).lines().map(str::len).collect::<Vec<_>>(), [32, 32, 6]);
     }
 
+    #[cfg(windows)]
     #[test]
     fn temp_files_are_new_and_unguessable() {
         assert_ne!(temp_file("x", "json"), temp_file("x", "json"));

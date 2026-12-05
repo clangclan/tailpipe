@@ -97,15 +97,22 @@ impl RawNode {
     }
 }
 
-/// The `tailscale` command line tool: on `PATH`, else the default Windows install.
+/// The `tailscale` command line tool, on `PATH` or in a standard install location.
 pub fn tailscale_exe() -> Option<PathBuf> {
     let name = if cfg!(windows) { "tailscale.exe" } else { "tailscale" };
     let on_path =
         std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join(name)).find(|f| f.is_file()));
-    on_path.or_else(|| {
-        let f = PathBuf::from(r"C:\Program Files\Tailscale\tailscale.exe");
-        (cfg!(windows) && f.is_file()).then_some(f)
-    })
+    #[cfg(windows)]
+    let locations = [r"C:\Program Files\Tailscale\tailscale.exe"];
+    #[cfg(target_os = "macos")]
+    let locations = [
+        "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+        "/opt/homebrew/bin/tailscale",
+        "/usr/local/bin/tailscale",
+    ];
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let locations: [&str; 0] = [];
+    on_path.or_else(|| locations.into_iter().map(PathBuf::from).find(|p| p.is_file()))
 }
 
 /// This PC's tailnet, from `tailscale status --json` (at most 5 s).
@@ -114,6 +121,8 @@ pub fn list() -> Result<Vec<Device>> {
     let exe = tailscale_exe().ok_or_else(|| anyhow!("Tailscale is not installed (no `tailscale` command found)"))?;
     let mut cmd = Command::new(&exe);
     cmd.args(["status", "--json"]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(target_os = "macos")]
+    cmd.env("TAILSCALE_BE_CLI", "1");
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

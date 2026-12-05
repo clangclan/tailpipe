@@ -164,6 +164,7 @@ pub fn join(dir: &str, name: &str, style: PathStyle) -> String {
         _ if dir.is_empty() => name.to_string(),
         PathStyle::Windows if dir.ends_with('\\') => format!("{dir}{name}"),
         PathStyle::Windows => format!("{dir}\\{name}"),
+        PathStyle::Posix if dir.ends_with('/') => format!("{dir}{name}"),
         PathStyle::Posix => format!("{dir}/{name}"),
     }
 }

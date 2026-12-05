@@ -270,7 +270,7 @@ fn table(ui: &mut Ui, pal: &Palette, rows: &[JobRow]) {
     });
 }
 
-/// This process's CPU use, from `GetProcessTimes` deltas divided by the logical processors.
+/// This process's CPU use, calculated from process time and the number of logical processors.
 #[derive(Default)]
 pub struct CpuMeter {
     last: Option<(Instant, u64)>,
@@ -278,8 +278,7 @@ pub struct CpuMeter {
 }
 
 impl CpuMeter {
-    /// The latest reading in percent (read again at most once a second); `None` until two
-    /// readings exist, or off Windows.
+    /// The latest reading in percent (read again at most once a second); `None` until two readings exist.
     pub fn sample(&mut self, now: Instant) -> Option<f64> {
         if self.last.is_some_and(|(t, _)| now.saturating_duration_since(t) < STEP) {
             return self.pct;
@@ -311,9 +310,17 @@ fn process_time_100ns() -> Option<u64> {
     (ok != 0).then(|| v(k) + v(u))
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 fn process_time_100ns() -> Option<u64> {
-    None
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+    // SAFETY: getrusage writes the process's usage into this buffer on success.
+    if unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    // SAFETY: getrusage succeeded.
+    let usage = unsafe { usage.assume_init() };
+    let ticks = |t: libc::timeval| t.tv_sec as u64 * 10_000_000 + t.tv_usec as u64 * 10;
+    Some(ticks(usage.ru_utime) + ticks(usage.ru_stime))
 }
 
 #[cfg(test)]

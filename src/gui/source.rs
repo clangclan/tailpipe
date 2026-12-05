@@ -50,7 +50,7 @@ pub trait Source: Send + Sync {
     }
 }
 
-/// This PC. Paths are absolute Windows paths.
+/// This PC. Paths are absolute native paths.
 pub struct LocalSource;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,15 +59,18 @@ pub enum RootKind {
     Drive,
 }
 
+#[cfg(windows)]
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+#[cfg(windows)]
 fn from_wide(buf: &[u16]) -> String {
     let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     String::from_utf16_lossy(&buf[..end])
 }
 
+#[cfg(windows)]
 fn known_folder(id: &windows_sys::core::GUID) -> Option<PathBuf> {
     use windows_sys::Win32::System::Com::CoTaskMemFree;
     use windows_sys::Win32::UI::Shell::SHGetKnownFolderPath;
@@ -87,6 +90,7 @@ fn known_folder(id: &windows_sys::core::GUID) -> Option<PathBuf> {
     out
 }
 
+#[cfg(windows)]
 fn drive_label(root: &str, letter: char) -> String {
     use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetVolumeInformationW};
     const REMOVABLE: u32 = 2;
@@ -131,6 +135,7 @@ fn drive_label(root: &str, letter: char) -> String {
 }
 
 /// The local tree's top level: Desktop, Documents, Downloads, Pictures, then the drives.
+#[cfg(windows)]
 pub fn local_roots() -> Vec<(String, PathBuf, RootKind)> {
     use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
     use windows_sys::Win32::UI::Shell::{FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Pictures};
@@ -157,8 +162,31 @@ pub fn local_roots() -> Vec<(String, PathBuf, RootKind)> {
     out
 }
 
+#[cfg(target_os = "macos")]
+pub fn local_roots() -> Vec<(String, PathBuf, RootKind)> {
+    let mut out = Vec::new();
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from).filter(|p| p.is_absolute()) {
+        for (label, folder) in [
+            ("홈", ""),
+            ("바탕 화면", "Desktop"),
+            ("문서", "Documents"),
+            ("다운로드", "Downloads"),
+            ("사진", "Pictures"),
+        ] {
+            let path = if folder.is_empty() { home.clone() } else { home.join(folder) };
+            if path.is_dir() {
+                out.push((label.to_string(), path, RootKind::Quick));
+            }
+        }
+    }
+    out.push(("시동 디스크 (/)".into(), PathBuf::from("/"), RootKind::Drive));
+    out.push(("마운트된 볼륨".into(), PathBuf::from("/Volumes"), RootKind::Drive));
+    out
+}
+
 /// True for a folder on another PC: a UNC path or a mapped network drive. Their folders are
 /// not walked for sizes (a whole NAS over SMB).
+#[cfg(windows)]
 pub fn on_network(path: &str) -> bool {
     const REMOTE: u32 = 4;
     let p = match path.strip_prefix(r"\\?\") {
@@ -176,6 +204,16 @@ pub fn on_network(path: &str) -> bool {
         return unsafe { windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(root.as_ptr()) } == REMOTE;
     }
     false
+}
+
+#[cfg(target_os = "macos")]
+pub fn on_network(path: &str) -> bool {
+    let Ok(path) = std::ffi::CString::new(path) else { return false };
+    let mut info = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: statfs fills the output on success, and the path is NUL-terminated.
+    unsafe {
+        libc::statfs(path.as_ptr(), info.as_mut_ptr()) == 0 && info.assume_init().f_flags & libc::MNT_LOCAL as u32 == 0
+    }
 }
 
 impl Source for LocalSource {
@@ -339,6 +377,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn network_folders_are_told_apart_from_local_ones() {
         assert!(on_network(r"\\nas\share\backup"));
         assert!(on_network(r"\\?\UNC\nas\share"));
@@ -351,6 +390,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn local_roots_have_quick_access_and_drives() {
         let roots = local_roots();
         assert!(roots.iter().any(|(_, p, k)| *k == RootKind::Quick && p.is_dir()), "{roots:?}");
@@ -359,5 +399,16 @@ mod tests {
         let quick = roots.iter().position(|r| r.2 == RootKind::Quick).unwrap();
         let drive = roots.iter().position(|r| r.2 == RootKind::Drive).unwrap();
         assert!(quick < drive, "quick access first");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_root_paths_can_be_opened_as_native_paths() {
+        use super::super::tree::{PathStyle, join};
+        let roots = local_roots();
+        assert!(roots.iter().any(|(_, p, k)| *k == RootKind::Drive && p == Path::new("/")));
+        assert!(roots.iter().any(|(_, p, k)| *k == RootKind::Drive && p == Path::new("/Volumes")));
+        assert_eq!(join("/", "Volumes", PathStyle::Posix), "/Volumes");
+        assert!(!on_network("/"));
     }
 }
